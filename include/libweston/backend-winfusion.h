@@ -45,8 +45,7 @@ struct weston_winfusion_backend_config {
     enum weston_renderer_type renderer;
 
     /** Output repaint refresh rate (in mHz). Supported values range from 0
-     * mHz to 1,000,000 mHz. 0 is a special value that triggers repaints
-     * only on capture requests, not on damages. */
+     * mHz to 1,000,000 mHz. */
     int refresh;
 };
 

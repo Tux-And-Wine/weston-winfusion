@@ -100,7 +100,8 @@ static void winfusion_output_disable_pixman(struct winfusion_output *);
 static void winfusion_output_disable_gl(struct winfusion_output *);
 static int winfusion_output_set_size(struct weston_output *, int, int);
 static int winfusion_output_start_repaint_loop(struct weston_output *);
-static int winfusion_output_repaint(struct weston_output *);
+static int winfusion_output_repaint_pixman(struct weston_output *);
+static int winfusion_output_repaint_gl(struct weston_output *);
 
 // input func
 static int winfusion_input_create(struct winfusion_backend *);
@@ -157,25 +158,19 @@ weston_backend_init(struct weston_compositor *compositor,
     if (!(backend = winfusion_backend_create(compositor, &config)))
         return -1;
 
-    if (winfusion_input_create(backend)) {
-        weston_log("Failed to create winfusion input.\n");
-        wl_list_remove(&backend->base.link);
-        free(backend);
-        return -1;
-    }
-
     return 0;
 }
+
+static const struct weston_windowed_output_api winfusion_windowsed_output_api = {
+        winfusion_output_set_size,
+        winfusion_head_create,
+};
 
 static struct winfusion_backend *
 winfusion_backend_create(struct weston_compositor *compositor,
                          struct weston_winfusion_backend_config *config)
 {
     struct winfusion_backend *backend;
-    static const struct weston_windowed_output_api winfusion_windowsed_output_api = {
-            winfusion_output_set_size,
-            winfusion_head_create,
-    };
     int ret;
 
     if (!(backend = zalloc(sizeof(*backend))))
@@ -229,7 +224,13 @@ winfusion_backend_create(struct weston_compositor *compositor,
         /* Support zwp_linux_explicit_synchronization_unstable_v1 to enable
          * testing. */
         if (linux_explicit_synchronization_setup(compositor) < 0)
-            goto err_free;
+            weston_log("Error: initializing explicit "
+                       " synchronization support failed.\n");
+    }
+
+    if (winfusion_input_create(backend)) {
+        weston_log("Failed to create winfusion input.\n");
+        goto err_free;
     }
 
     ret = weston_plugin_api_register(
@@ -289,11 +290,6 @@ static int winfusion_head_create(struct weston_backend *backend_base,
     head->base.backend = &backend->base;
 
     weston_head_set_connection_status(&head->base, true);
-    weston_head_set_supported_eotf_mask(
-            &head->base,WESTON_EOTF_MODE_SDR);
-    weston_head_set_supported_colorimetry_mask(
-            &head->base,WESTON_COLORIMETRY_MODE_DEFAULT);
-
     weston_compositor_add_head(backend->compositor, &head->base);
 
     return 0;
@@ -330,7 +326,7 @@ winfusion_output_create(struct weston_backend * backend_base, const char *name)
     output->base.enable = winfusion_output_enable;
     output->base.disable = winfusion_output_disable;
     output->base.attach_head = NULL;
-    output->base.repaint_only_on_capture = false;
+    output->base.detach_head = NULL;
 
     output->backend = backend;
 
@@ -360,35 +356,40 @@ static void winfusion_output_destroy(struct weston_output *output_base)
 static int winfusion_output_enable(struct weston_output *output_base)
 {
     struct winfusion_output *output = to_winfusion_output(output_base);
-    struct winfusion_backend *backend;
-    struct wl_event_loop *loop;
-    int ret = 0;
-
-    backend = output->backend;
-    loop = wl_display_get_event_loop(backend->compositor->wl_display);
-    output->finish_frame_timer = wl_event_loop_add_timer(
-            loop,finish_frame_handler, output);
-
-    if (!output->finish_frame_timer) {
-        weston_log("Failed to add finish frame timer.\n");
-        return -1;
-    }
+    struct winfusion_backend *backend = output->backend;
+    struct wl_event_loop *loop = wl_display_get_event_loop(backend->compositor->wl_display);
+    int ret;
 
     switch (backend->compositor->renderer->type) {
         case WESTON_RENDERER_GL:
             ret = winfusion_output_enable_gl(output);
+            if (ret < 0)
+                return -1;
+            output->base.repaint = winfusion_output_repaint_gl;
             break;
         case WESTON_RENDERER_PIXMAN:
             ret = winfusion_output_enable_pixman(output);
+            if (ret < 0)
+                return -1;
+            output->base.repaint = winfusion_output_repaint_pixman;
             break;
         case WESTON_RENDERER_NOOP:
+            ret = 0;
             break;
         case WESTON_RENDERER_AUTO:
             unreachable("Cannot have auto renderer at runtime");
     }
 
-    if (ret < 0) {
-        wl_event_source_remove(output->finish_frame_timer);
+    output->base.start_repaint_loop = winfusion_output_start_repaint_loop;
+    output->base.assign_planes = NULL;
+    output->base.set_backlight = NULL;
+    output->base.set_dpms = NULL;
+    output->base.switch_mode = NULL;
+    output->finish_frame_timer = wl_event_loop_add_timer(
+            loop,finish_frame_handler, output);
+
+    if (!output->finish_frame_timer) {
+        weston_log("Failed to add finish frame timer to event loop.\n");
         return -1;
     }
 
@@ -397,7 +398,8 @@ static int winfusion_output_enable(struct weston_output *output_base)
 
 static int winfusion_output_enable_pixman(struct winfusion_output *output)
 {
-    const struct pixman_renderer_interface *pixman;
+    const struct pixman_renderer_interface *pixman =
+            output->base.compositor->renderer->pixman;
     const struct pixman_renderer_output_options options = {
             .use_shadow = true,
             .fb_size = {
@@ -407,10 +409,10 @@ static int winfusion_output_enable_pixman(struct winfusion_output *output)
             .format = pixel_format_get_info(winfusion_pixel_formats[0])
     };
 
-    pixman = output->base.compositor->renderer->pixman;
-
-    if (pixman->output_create(&output->base, &options) < 0)
+    if (pixman->output_create(&output->base, &options) < 0) {
+        weston_log("Failed to create pixman renderer for output\n");
         return -1;
+    }
 
     output->render_buffer =
             pixman->create_image(&output->base, options.format,
@@ -529,13 +531,8 @@ winfusion_output_set_size(struct weston_output *output_base, int width, int heig
     wl_list_insert(&output->base.mode_list, &output->mode.link);
 
     output->base.current_mode = &output->mode;
-
-    output->base.start_repaint_loop = winfusion_output_start_repaint_loop;
-    output->base.repaint = winfusion_output_repaint;
-    output->base.assign_planes = NULL;
-    output->base.set_backlight = NULL;
-    output->base.set_dpms = NULL;
-    output->base.switch_mode = NULL;
+    weston_output_copy_native_mode(&output->base, &output->mode);
+    output->base.native_scale = output->base.current_scale;
 
     if (api && api->notify_output_set_size)
         api->notify_output_set_size(api->handle, width, height);
@@ -554,15 +551,42 @@ static int winfusion_output_start_repaint_loop(struct weston_output *output_base
     return 0;
 }
 
-static int winfusion_output_repaint(struct weston_output *output_base)
+static int winfusion_output_repaint_pixman(struct weston_output *output_base)
 {
     struct winfusion_output *output = to_winfusion_output(output_base);
     struct weston_winfusion_backend_api *api =
             get_winfusion_backend_api(output_base->compositor);
     struct weston_compositor *compositor;
     pixman_region32_t damage;
-    pixman_image_t *image;
-    int delay_msec;
+    pixman_image_t *image = NULL;
+
+    compositor = output->base.compositor;
+
+    if (api && api->notify_output_repaint_pixman) {
+        image = compositor->renderer->pixman->renderbuffer_get_image(
+                output->render_buffer);
+    }
+
+    pixman_region32_init(&damage);
+
+    weston_output_flush_damage_for_primary_plane(output_base, &damage);
+
+    compositor->renderer->repaint_output(output_base, &damage, output->render_buffer);
+
+    pixman_region32_fini(&damage);
+
+    if (image)
+        api->notify_output_repaint_pixman(api->handle,image);
+
+    weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
+    return 0;
+}
+
+static int winfusion_output_repaint_gl(struct weston_output *output_base)
+{
+    struct winfusion_output *output = to_winfusion_output(output_base);
+    struct weston_compositor *compositor;
+    pixman_region32_t damage;
 
     compositor = output->base.compositor;
 
@@ -570,27 +594,11 @@ static int winfusion_output_repaint(struct weston_output *output_base)
 
     weston_output_flush_damage_for_primary_plane(output_base, &damage);
 
-    delay_msec = (int) millihz_to_nsec(output->mode.refresh) / 1000000;
-    wl_event_source_timer_update(output->finish_frame_timer, delay_msec);
+    compositor->renderer->repaint_output(output_base, &damage, NULL);
 
-    if (compositor->renderer->type == WESTON_RENDERER_PIXMAN) {
-        compositor->renderer->repaint_output(
-                &output->base, &damage, output->render_buffer);
+    pixman_region32_fini(&damage);
 
-        pixman_region32_fini(&damage);
-
-        if (api && api->notify_output_repaint_pixman) {
-            image = compositor->renderer->pixman->renderbuffer_get_image(
-                    output->render_buffer);
-            api->notify_output_repaint_pixman(api->handle,image);
-        }
-    } else if (compositor->renderer->type == WESTON_RENDERER_GL) {
-        compositor->renderer->repaint_output(
-                &output->base, &damage, NULL);
-
-        pixman_region32_fini(&damage);
-    }
-
+    weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
     return 0;
 }
 
@@ -658,7 +666,7 @@ static int winfusion_input_create(struct winfusion_backend *backend)
     return 0;
 
 error_free:
-    if (backend->winfusion_touch_device != NULL) {
+    if (backend->winfusion_touch_device) {
         weston_touch_device_destroy(backend->winfusion_touch_device);
         backend->winfusion_touch_device = NULL;
     }
