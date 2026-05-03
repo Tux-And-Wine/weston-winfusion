@@ -71,8 +71,6 @@ struct winfusion_output {
     struct weston_mode mode;
     struct wl_event_source *finish_frame_timer;
     struct weston_renderbuffer *render_buffer;
-
-    EGLDisplay display;
 };
 
 static const uint32_t winfusion_pixel_formats[] = {
@@ -534,9 +532,6 @@ winfusion_output_set_size(struct weston_output *output_base, int width, int heig
     weston_output_copy_native_mode(&output->base, &output->mode);
     output->base.native_scale = output->base.current_scale;
 
-    if (api && api->notify_output_set_size)
-        api->notify_output_set_size(api->handle, width, height);
-
     return 0;
 }
 
@@ -562,11 +557,6 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
 
     compositor = output->base.compositor;
 
-    if (api && api->notify_output_repaint_pixman) {
-        image = compositor->renderer->pixman->renderbuffer_get_image(
-                output->render_buffer);
-    }
-
     pixman_region32_init(&damage);
 
     weston_output_flush_damage_for_primary_plane(output_base, &damage);
@@ -575,8 +565,11 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
 
     pixman_region32_fini(&damage);
 
-    if (image)
+    if (api && api->notify_output_repaint_pixman) {
+        image = compositor->renderer->pixman->renderbuffer_get_image(
+                output->render_buffer);
         api->notify_output_repaint_pixman(api->handle,image);
+    }
 
     weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
     return 0;
