@@ -536,6 +536,8 @@ platform_to_extension(EGLenum platform)
 		return "x11";
 	case EGL_PLATFORM_SURFACELESS_MESA:
 		return "surfaceless";
+	case EGL_PLATFORM_ANDROID_KHR:
+		return "android";
 	default:
 		assert(0 && "bad EGL platform enum");
 	}

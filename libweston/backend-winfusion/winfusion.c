@@ -198,6 +198,7 @@ winfusion_backend_create(struct weston_compositor *compositor,
             const struct gl_renderer_display_options options = {
                     .egl_platform = EGL_PLATFORM_ANDROID_KHR,
                     .egl_native_display = EGL_DEFAULT_DISPLAY,
+                    .egl_surface_type = EGL_WINDOW_BIT,
                     .formats = backend->formats,
                     .formats_count = backend->formats_count
             };
@@ -437,7 +438,7 @@ static int winfusion_output_enable_gl(struct winfusion_output *output)
 
     const struct gl_renderer_output_options options = {
             .window_for_legacy = api->window,
-            .window_for_platform = NULL,
+            .window_for_platform = api->window,
             .formats = backend->formats,
             .formats_count = backend->formats_count,
             .area.x = 0,
