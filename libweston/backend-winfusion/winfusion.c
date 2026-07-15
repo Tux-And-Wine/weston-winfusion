@@ -359,17 +359,24 @@ static int winfusion_output_enable(struct weston_output *output_base)
     struct wl_event_loop *loop = wl_display_get_event_loop(backend->compositor->wl_display);
     int ret;
 
+    output->finish_frame_timer = wl_event_loop_add_timer(
+            loop, finish_frame_handler, output);
+    if (!output->finish_frame_timer) {
+        weston_log("Failed to add finish frame timer to event loop.\n");
+        return -1;
+    }
+
     switch (backend->compositor->renderer->type) {
         case WESTON_RENDERER_GL:
             ret = winfusion_output_enable_gl(output);
             if (ret < 0)
-                return -1;
+                goto err_timer;
             output->base.repaint = winfusion_output_repaint_gl;
             break;
         case WESTON_RENDERER_PIXMAN:
             ret = winfusion_output_enable_pixman(output);
             if (ret < 0)
-                return -1;
+                goto err_timer;
             output->base.repaint = winfusion_output_repaint_pixman;
             break;
         case WESTON_RENDERER_NOOP:
@@ -384,15 +391,13 @@ static int winfusion_output_enable(struct weston_output *output_base)
     output->base.set_backlight = NULL;
     output->base.set_dpms = NULL;
     output->base.switch_mode = NULL;
-    output->finish_frame_timer = wl_event_loop_add_timer(
-            loop,finish_frame_handler, output);
-
-    if (!output->finish_frame_timer) {
-        weston_log("Failed to add finish frame timer to event loop.\n");
-        return -1;
-    }
 
     return 0;
+
+err_timer:
+    wl_event_source_remove(output->finish_frame_timer);
+    output->finish_frame_timer = NULL;
+    return -1;
 }
 
 static int winfusion_output_enable_pixman(struct winfusion_output *output)
@@ -467,7 +472,10 @@ static int winfusion_output_disable(struct weston_output *output_base)
 
     backend = output->backend;
 
-    wl_event_source_remove(output->finish_frame_timer);
+    if (output->finish_frame_timer) {
+        wl_event_source_remove(output->finish_frame_timer);
+        output->finish_frame_timer = NULL;
+    }
 
     switch (backend->compositor->renderer->type) {
         case WESTON_RENDERER_GL:
