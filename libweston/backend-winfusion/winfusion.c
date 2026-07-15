@@ -405,7 +405,7 @@ static int winfusion_output_enable_pixman(struct winfusion_output *output)
     const struct pixman_renderer_interface *pixman =
             output->base.compositor->renderer->pixman;
     const struct pixman_renderer_output_options options = {
-            .use_shadow = true,
+            .use_shadow = false,
             .fb_size = {
                     .width = output->base.current_mode->width,
                     .height = output->base.current_mode->height
@@ -564,7 +564,8 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
     const struct pixman_renderer_interface *pixman;
     struct weston_renderbuffer *render_buffer;
     pixman_region32_t damage;
-    pixman_image_t *image = NULL;
+    AHardwareBuffer *buffer;
+    bool ready;
 
     compositor = output->base.compositor;
     pixman = compositor->renderer->pixman;
@@ -578,13 +579,13 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
 
     pixman_region32_fini(&damage);
 
-    image = pixman->renderbuffer_get_image(render_buffer);
+    buffer = pixman->renderbuffer_get_ahb(render_buffer);
+    ready = pixman->renderbuffer_release_image(render_buffer);
     weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
 
-    if (api && api->notify_output_repaint_pixman && image)
-        api->notify_output_repaint_pixman(api->handle, image);
+    if (api && api->notify_output_repaint_pixman && buffer && ready)
+        api->notify_output_repaint_pixman(api->handle, buffer);
 
-    pixman->renderbuffer_release_image(render_buffer);
     weston_renderbuffer_unref(render_buffer);
     return 0;
 }

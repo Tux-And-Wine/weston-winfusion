@@ -32,6 +32,7 @@ extern "C" {
 #endif
 
 #include <stdint.h>
+#include <android/hardware_buffer.h>
 #include <libweston/libweston.h>
 #include <EGL/egl.h>
 
@@ -68,7 +69,7 @@ struct weston_winfusion_backend_api {
 
     void (*notify_output_set_size)(const void* handle, int width, int height);
 
-    void (*notify_output_repaint_pixman)(const void* handle, pixman_image_t* image);
+    void (*notify_output_repaint_pixman)(const void* handle, AHardwareBuffer* buffer);
 
     void (*notify_backend_destroy)(const void* handle);
 

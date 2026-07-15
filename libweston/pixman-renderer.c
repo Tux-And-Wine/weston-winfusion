@@ -76,6 +76,7 @@ struct pixman_renderbuffer {
 #ifdef __WINFUSION__
     AHardwareBuffer *ahb;
     uint32_t ahb_stride;
+    pixman_format_code_t ahb_format;
     void *ahb_locked_addr;
     bool ahb_locked;
 #endif
@@ -654,7 +655,7 @@ pixman_renderer_do_capture_tasks(struct weston_output *output,
 }
 
 #ifdef __WINFUSION__
-static void
+static bool
 pixman_renderer_unlock_ahardwarebuffer(struct weston_renderbuffer *renderbuffer);
 
 static bool
@@ -692,7 +693,7 @@ pixman_renderer_lock_ahardwarebuffer(struct weston_output *output,
         pixman_image_unref(rb->image);
 
     rb->image = pixman_image_create_bits_no_clear(
-            PIXMAN_a8b8g8r8,
+            rb->ahb_format,
             output->current_mode->width,
             output->current_mode->height,
             (uint32_t *) lock_addr,
@@ -707,7 +708,7 @@ pixman_renderer_lock_ahardwarebuffer(struct weston_output *output,
     return true;
 }
 
-static void
+static bool
 pixman_renderer_unlock_ahardwarebuffer(struct weston_renderbuffer *renderbuffer)
 {
     struct pixman_renderbuffer *rb;
@@ -717,14 +718,15 @@ pixman_renderer_unlock_ahardwarebuffer(struct weston_renderbuffer *renderbuffer)
 
     rb = to_pixman_renderbuffer(renderbuffer);
     if (!rb->ahb_locked)
-        return;
+        return true;
 
     ret = AHardwareBuffer_unlock(rb->ahb, NULL);
     if (ret) {
         weston_log("Failed to unlock AHardwareBuffer: %d.\n", ret);
-        return;
+        return false;
     }
     rb->ahb_locked = false;
+    return true;
 }
 #endif
 
@@ -1304,11 +1306,10 @@ pixman_renderer_create_image(struct weston_output *output,
     desc.width = width;
     desc.height = height;
     desc.layers = 1;
-    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM;
     desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
                  AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
-                 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
-                 AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
+                 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
 
     if (AHardwareBuffer_allocate(&desc, &renderbuffer->ahb)) {
         free(renderbuffer);
@@ -1317,6 +1318,7 @@ pixman_renderer_create_image(struct weston_output *output,
 
     AHardwareBuffer_describe(renderbuffer->ahb, &desc);
     renderbuffer->ahb_stride = desc.stride;
+    renderbuffer->ahb_format = format->pixman_format;
 
 #else
     renderbuffer->image =
@@ -1349,7 +1351,7 @@ pixman_renderer_renderbuffer_destroy(struct weston_renderbuffer *renderbuffer)
 	pixman_region32_fini(&rb->base.damage);
 
 #ifdef __WINFUSION__
-    if (rb->ahb && !rb->ahb_locked)
+    if (rb->ahb)
         AHardwareBuffer_release(rb->ahb);
 #endif
 

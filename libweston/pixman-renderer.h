@@ -64,6 +64,6 @@ struct pixman_renderer_interface {
 
 #ifdef __WINFUSION__
     AHardwareBuffer *(*renderbuffer_get_ahb)(struct weston_renderbuffer *renderbuffer);
-    void (*renderbuffer_release_image)(struct weston_renderbuffer *renderbuffer);
+    bool (*renderbuffer_release_image)(struct weston_renderbuffer *renderbuffer);
 #endif
 };
