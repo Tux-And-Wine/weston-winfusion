@@ -553,26 +553,31 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
     struct weston_winfusion_backend_api *api =
             get_winfusion_backend_api(output_base->compositor);
     struct weston_compositor *compositor;
+    const struct pixman_renderer_interface *pixman;
+    struct weston_renderbuffer *render_buffer;
     pixman_region32_t damage;
     pixman_image_t *image = NULL;
 
     compositor = output->base.compositor;
+    pixman = compositor->renderer->pixman;
+    render_buffer = weston_renderbuffer_ref(output->render_buffer);
 
     pixman_region32_init(&damage);
 
     weston_output_flush_damage_for_primary_plane(output_base, &damage);
 
-    compositor->renderer->repaint_output(output_base, &damage, output->render_buffer);
+    compositor->renderer->repaint_output(output_base, &damage, render_buffer);
 
     pixman_region32_fini(&damage);
 
-    if (api && api->notify_output_repaint_pixman) {
-        image = compositor->renderer->pixman->renderbuffer_get_image(
-                output->render_buffer);
-        api->notify_output_repaint_pixman(api->handle,image);
-    }
-
+    image = pixman->renderbuffer_get_image(render_buffer);
     weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
+
+    if (api && api->notify_output_repaint_pixman && image)
+        api->notify_output_repaint_pixman(api->handle, image);
+
+    pixman->renderbuffer_release_image(render_buffer);
+    weston_renderbuffer_unref(render_buffer);
     return 0;
 }
 
