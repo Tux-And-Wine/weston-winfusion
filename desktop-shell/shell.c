@@ -4045,12 +4045,12 @@ weston_view_set_initial_position(struct weston_view *view,
 				 struct desktop_shell *shell)
 {
 	struct weston_compositor *compositor = shell->compositor;
-	int32_t range_x, range_y;
-	int32_t x, y;
 	struct weston_output *output, *target_output = NULL;
+	struct shell_surface *shsurf;
 	struct weston_seat *seat;
 	pixman_rectangle32_t area;
 	struct weston_coord_global pos;
+	const char *app_id;
 
 	/* As a heuristic place the new window on the same output as the
 	 * pointer. Falling back to the output containing 0, 0.
@@ -4081,24 +4081,19 @@ weston_view_set_initial_position(struct weston_view *view,
 		return;
 	}
 
-	/* Valid range within output where the surface will still be onscreen.
-	 * If this is negative it means that the surface is bigger than
-	 * output.
-	 */
 	get_output_work_area(shell, target_output, &area);
 
-	x = area.x;
-	y = area.y;
-	range_x = area.width - view->surface->width;
-	range_y = area.height - view->surface->height;
+	shsurf = get_shell_surface(view->surface);
+	app_id = shsurf ? weston_desktop_surface_get_app_id(shsurf->desktop_surface) : NULL;
+	if (app_id && !strcmp(app_id, "explorer.exe") &&
+	    view->surface->width >= area.width * 9 / 10 &&
+	    view->surface->height <= area.height / 4) {
+		pos.c = weston_coord(area.x, area.y + area.height - view->surface->height);
+		weston_view_set_position(view, pos);
+		return;
+	}
 
-	if (range_x > 0)
-		x += random() % range_x;
-
-	if (range_y > 0)
-		y += random() % range_y;
-
-	pos.c = weston_coord(x, y);
+	pos.c = weston_coord(area.x, area.y);
 	weston_view_set_position(view, pos);
 }
 
