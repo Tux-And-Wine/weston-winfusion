@@ -29,6 +29,7 @@
 
 #include "config.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <libweston/backend-winfusion.h>
 #include <libweston/windowed-output-api.h>
@@ -71,6 +72,11 @@ struct winfusion_output {
     struct weston_mode mode;
     struct wl_event_source *finish_frame_timer;
     struct weston_renderbuffer *render_buffer;
+    /* GL offscreen AHB present (unified with Pixman). */
+    AHardwareBuffer *gl_ahb;
+    uint32_t *gl_read_pixels;
+    uint32_t gl_ahb_stride;
+    bool gl_use_ahb;
 };
 
 static const uint32_t winfusion_pixel_formats[] = {
@@ -433,40 +439,104 @@ err_renderer:
     return -1;
 }
 
-static int winfusion_output_enable_gl(struct winfusion_output *output)
+static int winfusion_output_enable_gl_ahb(struct winfusion_output *output)
 {
-    struct winfusion_backend *backend = output->backend;
     const struct weston_mode *mode = output->base.current_mode;
     const struct weston_renderer *renderer = output->base.compositor->renderer;
-    struct weston_winfusion_backend_api *api =
-            get_winfusion_backend_api(backend->compositor);
-
     /*
-     * Current GL path presents into the Android EGL window (api->window).
-     * The long-term WinFusion plan is a unified AHardwareBuffer present path
-     * (see notify_output_repaint_buffer), using GL FBO/offscreen + AHB import
-     * so Pixman and GL share one Java zero-copy texture path. Until that is
-     * implemented, keep window surfaces for GL.
+     * create_fbo requires gl_internalformat GL_RGB8/GL_RGBA8. XBGR8888 used
+     * for window configs has none; ARGB8888 provides GL_RGBA8. glReadPixels
+     * on this device uses compositor read_format ARGB8888 (BGRA bytes).
      */
-    const struct gl_renderer_output_options options = {
-            .window_for_legacy = api->window,
-            .window_for_platform = api->window,
-            .formats = backend->formats,
-            .formats_count = backend->formats_count,
-            .area.x = 0,
-            .area.y = 0,
-            .area.width = mode->width,
-            .area.height = mode->height,
-            .fb_size.width = mode->width,
-            .fb_size.height = mode->height,
+    const struct pixel_format_info *format =
+            pixel_format_get_info(DRM_FORMAT_ARGB8888);
+    AHardwareBuffer_Desc desc = {};
+
+    const struct gl_renderer_fbo_options fbo_options = {
+            .fb_size = {
+                    .width = mode->width,
+                    .height = mode->height,
+            },
+            .area = {
+                    .x = 0,
+                    .y = 0,
+                    .width = mode->width,
+                    .height = mode->height,
+            },
     };
 
-    if (renderer->gl->output_window_create(&output->base, &options) < 0) {
-        weston_log("Failed to create gl window\n");
+    if (!format || !format->gl_internalformat ||
+        !renderer->gl->output_fbo_create || !renderer->gl->create_fbo)
+        return -1;
+
+    if (renderer->gl->output_fbo_create(&output->base, &fbo_options) < 0) {
+        weston_log("Failed to create gl FBO output state\n");
         return -1;
     }
 
+    desc.width = mode->width;
+    desc.height = mode->height;
+    desc.layers = 1;
+    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                 AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+                 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+
+    if (AHardwareBuffer_allocate(&desc, &output->gl_ahb)) {
+        weston_log("Failed to allocate GL AHardwareBuffer\n");
+        goto err_output;
+    }
+
+    AHardwareBuffer_describe(output->gl_ahb, &desc);
+    output->gl_ahb_stride = desc.stride;
+
+    output->gl_read_pixels = calloc((size_t) mode->width * mode->height,
+                                    sizeof(uint32_t));
+    if (!output->gl_read_pixels) {
+        weston_log("Failed to allocate GL readback buffer\n");
+        goto err_ahb;
+    }
+
+    output->render_buffer =
+            renderer->gl->create_fbo(&output->base, format,
+                                     mode->width, mode->height,
+                                     output->gl_read_pixels);
+    if (!output->render_buffer) {
+        weston_log("Failed to create GL FBO renderbuffer for AHB "
+                   "(format=%s internal=0x%x)\n",
+                   format->drm_format_name,
+                   format->gl_internalformat);
+        goto err_read;
+    }
+
+    output->gl_use_ahb = true;
+    weston_log("GL output using unified AHardwareBuffer present\n");
     return 0;
+
+err_read:
+    free(output->gl_read_pixels);
+    output->gl_read_pixels = NULL;
+err_ahb:
+    AHardwareBuffer_release(output->gl_ahb);
+    output->gl_ahb = NULL;
+err_output:
+    renderer->gl->output_destroy(&output->base);
+    return -1;
+}
+
+static int winfusion_output_enable_gl(struct winfusion_output *output)
+{
+    /*
+     * Use offscreen FBO + AHardwareBuffer present only. Sharing the same
+     * Android Surface with Java GLSurfaceView for window-GL is unsafe
+     * (EGL already-connected). Window path can return later as a
+     * separate mode that pauses the Java renderer.
+     */
+    if (winfusion_output_enable_gl_ahb(output) == 0)
+        return 0;
+
+    weston_log("Failed to enable GL unified AHardwareBuffer present\n");
+    return -1;
 }
 
 static int winfusion_output_disable(struct weston_output *output_base)
@@ -514,7 +584,19 @@ static void winfusion_output_disable_gl(struct winfusion_output *output)
     struct weston_compositor *compositor = output->base.compositor;
     const struct weston_renderer *renderer = compositor->renderer;
 
+    if (output->render_buffer) {
+        weston_renderbuffer_unref(output->render_buffer);
+        output->render_buffer = NULL;
+    }
     renderer->gl->output_destroy(&output->base);
+
+    free(output->gl_read_pixels);
+    output->gl_read_pixels = NULL;
+    if (output->gl_ahb) {
+        AHardwareBuffer_release(output->gl_ahb);
+        output->gl_ahb = NULL;
+    }
+    output->gl_use_ahb = false;
 }
 
 static int
@@ -602,23 +684,78 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
     return 0;
 }
 
+static void
+winfusion_copy_bgra_to_ahb(void *dst, uint32_t dst_stride_px,
+                           const uint32_t *src, uint32_t width, uint32_t height)
+{
+    uint32_t y, x;
+
+    for (y = 0; y < height; y++) {
+        uint32_t *drow = (uint32_t *) ((uint8_t *) dst +
+                                       (size_t) y * dst_stride_px * 4);
+        const uint32_t *srow = src + (size_t) y * width;
+
+        for (x = 0; x < width; x++) {
+            uint32_t p = srow[x];
+            /* ARGB8888/BGRA bytes from glReadPixels -> RGBA for AHB. */
+            drow[x] = ((p & 0x00ff0000) >> 16) |
+                      (p & 0x0000ff00) |
+                      ((p & 0x000000ff) << 16) |
+                      (p & 0xff000000);
+        }
+    }
+}
+
 static int winfusion_output_repaint_gl(struct weston_output *output_base)
 {
     struct winfusion_output *output = to_winfusion_output(output_base);
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(output_base->compositor);
     struct weston_compositor *compositor;
+    struct weston_renderbuffer *render_buffer = NULL;
     pixman_region32_t damage;
 
     compositor = output->base.compositor;
 
     pixman_region32_init(&damage);
-
     weston_output_flush_damage_for_primary_plane(output_base, &damage);
 
-    compositor->renderer->repaint_output(output_base, &damage, NULL);
+    if (output->gl_use_ahb && output->render_buffer) {
+        render_buffer = weston_renderbuffer_ref(output->render_buffer);
+        compositor->renderer->repaint_output(output_base, &damage,
+                                             render_buffer);
+    } else {
+        compositor->renderer->repaint_output(output_base, &damage, NULL);
+    }
 
     pixman_region32_fini(&damage);
-
     weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
+
+    if (output->gl_use_ahb && output->gl_ahb && output->gl_read_pixels && api) {
+        void *dst = NULL;
+        int ret = AHardwareBuffer_lock(output->gl_ahb,
+                                       AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+                                       -1, NULL, &dst);
+        if (!ret && dst) {
+            const uint32_t width = (uint32_t) output->base.current_mode->width;
+            const uint32_t height = (uint32_t) output->base.current_mode->height;
+
+            winfusion_copy_bgra_to_ahb(dst, output->gl_ahb_stride,
+                                       output->gl_read_pixels, width, height);
+            AHardwareBuffer_unlock(output->gl_ahb, NULL);
+
+            if (api->notify_output_repaint_buffer)
+                api->notify_output_repaint_buffer(api->handle, output->gl_ahb);
+            else if (api->notify_output_repaint_pixman)
+                api->notify_output_repaint_pixman(api->handle, output->gl_ahb);
+        } else {
+            weston_log("Failed to lock GL AHardwareBuffer for present: %d\n",
+                       ret);
+        }
+    }
+
+    if (render_buffer)
+        weston_renderbuffer_unref(render_buffer);
     return 0;
 }
 

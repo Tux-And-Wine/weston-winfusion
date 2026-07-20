@@ -690,6 +690,17 @@ gl_renderer_create_fbo(struct weston_output *output,
 		return NULL;
 	}
 
+	/*
+	 * FBO creation needs a current context. Window outputs make current
+	 * via use_output(); FBO/offscreen outputs use EGL_NO_SURFACE.
+	 */
+	if (eglMakeCurrent(gr->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+			   gr->egl_context) == EGL_FALSE) {
+		weston_log("Failed to make EGL context current for FBO create\n");
+		gl_renderer_print_egl_error_state();
+		return NULL;
+	}
+
 	renderbuffer = xzalloc(sizeof(*renderbuffer));
 
 	glGenFramebuffers(1, &renderbuffer->fbo);
@@ -4307,7 +4318,9 @@ gl_renderer_output_destroy(struct weston_output *output)
 	eglMakeCurrent(gr->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
 		       gr->egl_context);
 
-	weston_platform_destroy_egl_surface(gr->egl_display, go->egl_surface);
+	if (go->egl_surface != EGL_NO_SURFACE)
+		weston_platform_destroy_egl_surface(gr->egl_display,
+						    go->egl_surface);
 
 	if (!wl_list_empty(&go->timeline_render_point_list))
 		weston_log("warning: discarding pending timeline render"
