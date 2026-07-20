@@ -441,6 +441,13 @@ static int winfusion_output_enable_gl(struct winfusion_output *output)
     struct weston_winfusion_backend_api *api =
             get_winfusion_backend_api(backend->compositor);
 
+    /*
+     * Current GL path presents into the Android EGL window (api->window).
+     * The long-term WinFusion plan is a unified AHardwareBuffer present path
+     * (see notify_output_repaint_buffer), using GL FBO/offscreen + AHB import
+     * so Pixman and GL share one Java zero-copy texture path. Until that is
+     * implemented, keep window surfaces for GL.
+     */
     const struct gl_renderer_output_options options = {
             .window_for_legacy = api->window,
             .window_for_platform = api->window,
@@ -584,8 +591,12 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
     ready = pixman->renderbuffer_release_image(render_buffer);
     weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
 
-    if (api && api->notify_output_repaint_pixman && buffer && ready)
-        api->notify_output_repaint_pixman(api->handle, buffer);
+    if (buffer && ready && api) {
+        if (api->notify_output_repaint_buffer)
+            api->notify_output_repaint_buffer(api->handle, buffer);
+        else if (api->notify_output_repaint_pixman)
+            api->notify_output_repaint_pixman(api->handle, buffer);
+    }
 
     weston_renderbuffer_unref(render_buffer);
     return 0;

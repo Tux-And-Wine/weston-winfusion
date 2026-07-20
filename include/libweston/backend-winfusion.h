@@ -69,6 +69,17 @@ struct weston_winfusion_backend_api {
 
     void (*notify_output_set_size)(const void* handle, int width, int height);
 
+    /**
+     * Unified present path for renderer output frames as AHardwareBuffer.
+     * Used by Pixman today; GL/Vulkan backends should call the same entry
+     * when they present offscreen AHB frames instead of an EGL window.
+     */
+    void (*notify_output_repaint_buffer)(const void* handle, AHardwareBuffer* buffer);
+
+    /**
+     * Legacy alias for notify_output_repaint_buffer. Kept so existing
+     * WinFusion builds continue to work until they migrate.
+     */
     void (*notify_output_repaint_pixman)(const void* handle, AHardwareBuffer* buffer);
 
     void (*notify_backend_destroy)(const void* handle);
