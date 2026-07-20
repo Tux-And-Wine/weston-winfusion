@@ -33,6 +33,10 @@
 #include "backend.h"
 #include "libweston-internal.h"
 
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+#endif
+
 #ifdef ENABLE_EGL
 
 #include <EGL/egl.h>
@@ -234,4 +238,15 @@ struct gl_renderer_interface {
 						  const struct pixel_format_info *format,
 						  int width, int height,
 						  uint32_t *pixels);
+
+#ifdef __ANDROID__
+	/**
+	 * Create a renderbuffer that uses an AHardwareBuffer as the color
+	 * attachment via EGLImage (no glReadPixels). The buffer is not
+	 * owned by the renderer; the caller must keep it alive until the
+	 * renderbuffer is destroyed. On success, GL draws into the AHB.
+	 */
+	struct weston_renderbuffer *(*create_ahb_fbo)(struct weston_output *output,
+						      AHardwareBuffer *ahb);
+#endif
 };

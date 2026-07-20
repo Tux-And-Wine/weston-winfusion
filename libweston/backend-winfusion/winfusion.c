@@ -31,6 +31,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <GLES2/gl2.h>
 #include <libweston/backend-winfusion.h>
 #include <libweston/windowed-output-api.h>
 #include <linux-explicit-synchronization.h>
@@ -72,11 +73,14 @@ struct winfusion_output {
     struct weston_mode mode;
     struct wl_event_source *finish_frame_timer;
     struct weston_renderbuffer *render_buffer;
-    /* GL offscreen AHB present (unified with Pixman). */
-    AHardwareBuffer *gl_ahb;
-    uint32_t *gl_read_pixels;
+    /* GL AHB present: GPU-direct (preferred) or readback fallback. */
+    AHardwareBuffer *gl_ahb[2];
+    struct weston_renderbuffer *gl_ahb_rb[2];
+    uint32_t *gl_read_pixels; /* tightly packed; only for readback path */
     uint32_t gl_ahb_stride;
+    int gl_ahb_draw;
     bool gl_use_ahb;
+    bool gl_use_gpu_direct;
 };
 
 static const uint32_t winfusion_pixel_formats[] = {
@@ -439,18 +443,36 @@ err_renderer:
     return -1;
 }
 
+static void
+winfusion_output_release_gl_ahb(struct winfusion_output *output)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        if (output->gl_ahb_rb[i]) {
+            weston_renderbuffer_unref(output->gl_ahb_rb[i]);
+            output->gl_ahb_rb[i] = NULL;
+        }
+        if (output->gl_ahb[i]) {
+            AHardwareBuffer_release(output->gl_ahb[i]);
+            output->gl_ahb[i] = NULL;
+        }
+    }
+    free(output->gl_read_pixels);
+    output->gl_read_pixels = NULL;
+    output->render_buffer = NULL;
+    output->gl_ahb_draw = 0;
+    output->gl_ahb_stride = 0;
+    output->gl_use_ahb = false;
+    output->gl_use_gpu_direct = false;
+}
+
 static int winfusion_output_enable_gl_ahb(struct winfusion_output *output)
 {
     const struct weston_mode *mode = output->base.current_mode;
     const struct weston_renderer *renderer = output->base.compositor->renderer;
-    /*
-     * create_fbo requires gl_internalformat GL_RGB8/GL_RGBA8. XBGR8888 used
-     * for window configs has none; ARGB8888 provides GL_RGBA8. glReadPixels
-     * on this device uses compositor read_format ARGB8888 (BGRA bytes).
-     */
-    const struct pixel_format_info *format =
-            pixel_format_get_info(DRM_FORMAT_ARGB8888);
     AHardwareBuffer_Desc desc = {};
+    int i;
 
     const struct gl_renderer_fbo_options fbo_options = {
             .fb_size = {
@@ -465,8 +487,7 @@ static int winfusion_output_enable_gl_ahb(struct winfusion_output *output)
             },
     };
 
-    if (!format || !format->gl_internalformat ||
-        !renderer->gl->output_fbo_create || !renderer->gl->create_fbo)
+    if (!renderer->gl->output_fbo_create)
         return -1;
 
     if (renderer->gl->output_fbo_create(&output->base, &fbo_options) < 0) {
@@ -474,52 +495,82 @@ static int winfusion_output_enable_gl_ahb(struct winfusion_output *output)
         return -1;
     }
 
-    desc.width = mode->width;
-    desc.height = mode->height;
-    desc.layers = 1;
-    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
-    desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
-                 AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
-                 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+    /* 1) GPU-direct: AHB as FBO color attachment (no glReadPixels). */
+    if (renderer->gl->create_ahb_fbo) {
+        desc.width = mode->width;
+        desc.height = mode->height;
+        desc.layers = 1;
+        desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        desc.usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
 
-    if (AHardwareBuffer_allocate(&desc, &output->gl_ahb)) {
-        weston_log("Failed to allocate GL AHardwareBuffer\n");
-        goto err_output;
+        for (i = 0; i < 2; i++) {
+            if (AHardwareBuffer_allocate(&desc, &output->gl_ahb[i])) {
+                weston_log("Failed to allocate GL AHardwareBuffer[%d]\n", i);
+                goto gpu_fail;
+            }
+            output->gl_ahb_rb[i] =
+                    renderer->gl->create_ahb_fbo(&output->base,
+                                                 output->gl_ahb[i]);
+            if (!output->gl_ahb_rb[i]) {
+                weston_log("Failed to create AHB FBO renderbuffer[%d]\n", i);
+                goto gpu_fail;
+            }
+        }
+
+        output->gl_ahb_draw = 0;
+        output->render_buffer = output->gl_ahb_rb[0];
+        output->gl_use_ahb = true;
+        output->gl_use_gpu_direct = true;
+        weston_log("GL output using GPU-direct AHardwareBuffer present\n");
+        return 0;
+
+gpu_fail:
+        winfusion_output_release_gl_ahb(output);
+        weston_log("GPU-direct AHB unavailable, trying readback path\n");
+        /* FBO output state from the first output_fbo_create remains valid. */
     }
 
-    AHardwareBuffer_describe(output->gl_ahb, &desc);
-    output->gl_ahb_stride = desc.stride;
+    /* 2) Fallback: FBO + glReadPixels into AHB. */
+    {
+        const struct pixel_format_info *format =
+                pixel_format_get_info(DRM_FORMAT_ARGB8888);
 
-    output->gl_read_pixels = calloc((size_t) mode->width * mode->height,
-                                    sizeof(uint32_t));
-    if (!output->gl_read_pixels) {
-        weston_log("Failed to allocate GL readback buffer\n");
-        goto err_ahb;
+        desc = (AHardwareBuffer_Desc){
+                .width = mode->width,
+                .height = mode->height,
+                .layers = 1,
+                .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+                .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                         AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+                         AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+        };
+        if (!format || !renderer->gl->create_fbo)
+            goto err;
+        if (AHardwareBuffer_allocate(&desc, &output->gl_ahb[0]))
+            goto err;
+        AHardwareBuffer_describe(output->gl_ahb[0], &desc);
+        output->gl_ahb_stride = desc.stride;
+        output->gl_read_pixels =
+                calloc((size_t) mode->width * mode->height, sizeof(uint32_t));
+        if (!output->gl_read_pixels)
+            goto err;
+        output->gl_ahb_rb[0] = renderer->gl->create_fbo(
+                &output->base, format, mode->width, mode->height,
+                output->gl_read_pixels);
+        if (!output->gl_ahb_rb[0])
+            goto err;
+
+        output->render_buffer = output->gl_ahb_rb[0];
+        output->gl_ahb_draw = 0;
+        output->gl_use_ahb = true;
+        output->gl_use_gpu_direct = false;
+        weston_log("GL output using AHardwareBuffer present (readback)\n");
+        return 0;
     }
 
-    output->render_buffer =
-            renderer->gl->create_fbo(&output->base, format,
-                                     mode->width, mode->height,
-                                     output->gl_read_pixels);
-    if (!output->render_buffer) {
-        weston_log("Failed to create GL FBO renderbuffer for AHB "
-                   "(format=%s internal=0x%x)\n",
-                   format->drm_format_name,
-                   format->gl_internalformat);
-        goto err_read;
-    }
-
-    output->gl_use_ahb = true;
-    weston_log("GL output using unified AHardwareBuffer present\n");
-    return 0;
-
-err_read:
-    free(output->gl_read_pixels);
-    output->gl_read_pixels = NULL;
-err_ahb:
-    AHardwareBuffer_release(output->gl_ahb);
-    output->gl_ahb = NULL;
-err_output:
+err:
+    winfusion_output_release_gl_ahb(output);
     renderer->gl->output_destroy(&output->base);
     return -1;
 }
@@ -584,19 +635,8 @@ static void winfusion_output_disable_gl(struct winfusion_output *output)
     struct weston_compositor *compositor = output->base.compositor;
     const struct weston_renderer *renderer = compositor->renderer;
 
-    if (output->render_buffer) {
-        weston_renderbuffer_unref(output->render_buffer);
-        output->render_buffer = NULL;
-    }
+    winfusion_output_release_gl_ahb(output);
     renderer->gl->output_destroy(&output->base);
-
-    free(output->gl_read_pixels);
-    output->gl_read_pixels = NULL;
-    if (output->gl_ahb) {
-        AHardwareBuffer_release(output->gl_ahb);
-        output->gl_ahb = NULL;
-    }
-    output->gl_use_ahb = false;
 }
 
 static int
@@ -697,7 +737,6 @@ winfusion_copy_bgra_to_ahb(void *dst, uint32_t dst_stride_px,
 
         for (x = 0; x < width; x++) {
             uint32_t p = srow[x];
-            /* ARGB8888/BGRA bytes from glReadPixels -> RGBA for AHB. */
             drow[x] = ((p & 0x00ff0000) >> 16) |
                       (p & 0x0000ff00) |
                       ((p & 0x000000ff) << 16) |
@@ -713,17 +752,45 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
             get_winfusion_backend_api(output_base->compositor);
     struct weston_compositor *compositor;
     struct weston_renderbuffer *render_buffer = NULL;
+    AHardwareBuffer *present_ahb = NULL;
     pixman_region32_t damage;
+    int draw;
 
     compositor = output->base.compositor;
 
     pixman_region32_init(&damage);
     weston_output_flush_damage_for_primary_plane(output_base, &damage);
 
-    if (output->gl_use_ahb && output->render_buffer) {
+    if (output->gl_use_ahb && output->gl_use_gpu_direct) {
+        draw = output->gl_ahb_draw;
+        render_buffer = weston_renderbuffer_ref(output->gl_ahb_rb[draw]);
+        compositor->renderer->repaint_output(output_base, &damage,
+                                             render_buffer);
+        glFinish();
+        present_ahb = output->gl_ahb[draw];
+        output->gl_ahb_draw = 1 - draw;
+        output->render_buffer = output->gl_ahb_rb[output->gl_ahb_draw];
+    } else if (output->gl_use_ahb && output->render_buffer &&
+               output->gl_read_pixels) {
         render_buffer = weston_renderbuffer_ref(output->render_buffer);
         compositor->renderer->repaint_output(output_base, &damage,
                                              render_buffer);
+        {
+            void *dst = NULL;
+            int ret = AHardwareBuffer_lock(
+                    output->gl_ahb[0],
+                    AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+                    -1, NULL, &dst);
+            if (!ret && dst) {
+                winfusion_copy_bgra_to_ahb(
+                        dst, output->gl_ahb_stride,
+                        output->gl_read_pixels,
+                        (uint32_t) output->base.current_mode->width,
+                        (uint32_t) output->base.current_mode->height);
+                AHardwareBuffer_unlock(output->gl_ahb[0], NULL);
+                present_ahb = output->gl_ahb[0];
+            }
+        }
     } else {
         compositor->renderer->repaint_output(output_base, &damage, NULL);
     }
@@ -731,27 +798,11 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
     pixman_region32_fini(&damage);
     weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
 
-    if (output->gl_use_ahb && output->gl_ahb && output->gl_read_pixels && api) {
-        void *dst = NULL;
-        int ret = AHardwareBuffer_lock(output->gl_ahb,
-                                       AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
-                                       -1, NULL, &dst);
-        if (!ret && dst) {
-            const uint32_t width = (uint32_t) output->base.current_mode->width;
-            const uint32_t height = (uint32_t) output->base.current_mode->height;
-
-            winfusion_copy_bgra_to_ahb(dst, output->gl_ahb_stride,
-                                       output->gl_read_pixels, width, height);
-            AHardwareBuffer_unlock(output->gl_ahb, NULL);
-
-            if (api->notify_output_repaint_buffer)
-                api->notify_output_repaint_buffer(api->handle, output->gl_ahb);
-            else if (api->notify_output_repaint_pixman)
-                api->notify_output_repaint_pixman(api->handle, output->gl_ahb);
-        } else {
-            weston_log("Failed to lock GL AHardwareBuffer for present: %d\n",
-                       ret);
-        }
+    if (present_ahb && api) {
+        if (api->notify_output_repaint_buffer)
+            api->notify_output_repaint_buffer(api->handle, present_ahb);
+        else if (api->notify_output_repaint_pixman)
+            api->notify_output_repaint_pixman(api->handle, present_ahb);
     }
 
     if (render_buffer)
