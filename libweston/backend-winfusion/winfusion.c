@@ -483,6 +483,7 @@ static int winfusion_output_disable(struct weston_output *output_base)
             break;
         case WESTON_RENDERER_PIXMAN:
             winfusion_output_disable_pixman(output);
+            break;
         case WESTON_RENDERER_NOOP:
             break;
         case WESTON_RENDERER_AUTO:
