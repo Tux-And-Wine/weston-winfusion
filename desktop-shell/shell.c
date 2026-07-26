@@ -4083,12 +4083,26 @@ weston_view_set_initial_position(struct weston_view *view,
 
 	get_output_work_area(shell, target_output, &area);
 
+	/* Wine's "explorer.exe /desktop=shell" creates two independent toplevels
+	 * that both report app_id "explorer.exe": the virtual desktop window and
+	 * the Shell_TrayWnd taskbar. Wine already places the taskbar along the
+	 * bottom edge of its virtual screen, but Wayland gives clients no way to
+	 * request a toplevel position, so we have to recognise it here.
+	 *
+	 * Don't require the taskbar to match the output width: it is created
+	 * from GetSystemMetrics(SM_CXSCREEN) at a point where Wine may still be
+	 * using its default 1024-wide virtual screen, so it can legitimately be
+	 * narrower than the output (e.g. 1024 wide on a 1280 wide output). Match
+	 * on the shape instead - a very wide, very short window - which reliably
+	 * distinguishes the dock from the desktop window. */
 	shsurf = get_shell_surface(view->surface);
 	app_id = shsurf ? weston_desktop_surface_get_app_id(shsurf->desktop_surface) : NULL;
 	if (app_id && !strcmp(app_id, "explorer.exe") &&
-	    view->surface->width >= area.width * 9 / 10 &&
-	    view->surface->height <= area.height / 4) {
-		pos.c = weston_coord(area.x, area.y + area.height - view->surface->height);
+	    view->surface->width > 0 && view->surface->height > 0 &&
+	    view->surface->height <= area.height / 4 &&
+	    view->surface->width >= view->surface->height * 4) {
+		pos.c = weston_coord(area.x,
+				     area.y + area.height - view->surface->height);
 		weston_view_set_position(view, pos);
 		return;
 	}
