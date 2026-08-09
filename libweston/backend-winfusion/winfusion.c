@@ -1,0 +1,1046 @@
+/*
+ * Copyright © 2010-2011 Benjamin Franzke
+ * Copyright © 2012 Intel Corporation
+ * Copyright © 2013 Jason Ekstrand
+ * Copyright 2022 Collabora, Ltd.
+ * Copyright © 2025 Junyu Long
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining
+ * a copy of this software and associated documentation files (the
+ * "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to
+ * the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the
+ * next paragraph) shall be included in all copies or substantial
+ * portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT.  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+ * BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+#include "config.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <GLES2/gl2.h>
+#include <libweston/backend-winfusion.h>
+#include <libweston/windowed-output-api.h>
+#include "linux-explicit-synchronization.h"
+#include "pixel-formats.h"
+#include "pixman-renderer.h"
+#include "shared/weston-drm-fourcc.h"
+#include "shared/timespec-util.h"
+#include "renderer-gl/gl-renderer.h"
+#include "backend.h"
+#include "libweston-internal.h"
+#include "shared/weston-egl-ext.h"
+
+#define DEFAULT_OUTPUT_REPAINT_REFRESH 60000 // (mHz) = 60Hz
+#define MAX_OUTPUT_REPAINT_REFRESH 1000000 // (mHz) = 1000Hz
+#define WINFUSION_HEAD_MAKE "weston"
+#define WINFUSION_HEAD_MODEL "winfusion"
+#define WINFUSION_SEAT_NAME "winfusion"
+#define WINFUSION_TOUCH_DEVICE_PATH "winfusion-touch"
+
+struct winfusion_backend {
+    struct weston_backend base;
+    struct weston_compositor *compositor;
+
+    struct weston_seat winfusion_seat;
+    struct weston_touch_device *winfusion_touch_device;
+
+    const struct pixel_format_info **formats;
+    unsigned int formats_count;
+
+    int refresh;
+};
+
+struct winfusion_head {
+    struct weston_head base;
+};
+
+struct winfusion_output {
+    struct weston_output base;
+    struct winfusion_backend *backend;
+
+    struct weston_mode mode;
+    struct wl_event_source *finish_frame_timer;
+    weston_renderbuffer_t render_buffer;
+    /* GL AHB present: GPU-direct (preferred) or readback fallback. */
+    AHardwareBuffer *gl_ahb[2];
+    weston_renderbuffer_t gl_ahb_rb[2];
+    uint32_t *gl_read_pixels; /* tightly packed; only for readback path */
+    uint32_t gl_ahb_stride;
+    int gl_ahb_draw;
+    bool gl_use_ahb;
+    bool gl_use_gpu_direct;
+};
+
+static const uint32_t winfusion_pixel_formats[] = {
+        DRM_FORMAT_XBGR8888
+};
+
+// backend func
+static struct winfusion_backend * winfusion_backend_create(struct weston_compositor *,
+        struct weston_winfusion_backend_config *);
+static void winfusion_backend_destroy(struct weston_backend *);
+
+// head func
+static int winfusion_head_create(struct weston_backend *, const char *);
+static void winfusion_head_destroy(struct weston_head *);
+
+// output func
+static struct weston_output *
+        winfusion_output_create(struct weston_backend *, const char *);
+static void winfusion_output_destroy(struct weston_output *);
+static int winfusion_output_enable(struct weston_output *);
+static int winfusion_output_enable_pixman(struct winfusion_output *);
+static int winfusion_output_enable_gl(struct winfusion_output *);
+static int winfusion_output_disable(struct weston_output *);
+static void winfusion_output_disable_pixman(struct winfusion_output *);
+static void winfusion_output_disable_gl(struct winfusion_output *);
+static int winfusion_output_set_size(struct weston_output *, int, int);
+static int winfusion_output_start_repaint_loop(struct weston_output *);
+static int winfusion_output_repaint_pixman(struct weston_output *);
+static int winfusion_output_repaint_gl(struct weston_output *);
+
+// input func
+static int winfusion_input_create(struct winfusion_backend *);
+static void winfusion_input_destroy(struct winfusion_backend *);
+
+// backend api
+void winfusion_input_touch(const struct weston_backend *, int, int, float, float);
+void winfusion_input_keyboard(const struct weston_backend *, int, int);
+void winfusion_input_pointer(const struct weston_backend *, int, float, float);
+void winfusion_input_button(const struct weston_backend *, int, int);
+void winfusion_input_axis(const struct weston_backend *, int, float, bool, int);
+
+// common func
+static int finish_frame_handler(void *data);
+static void config_init_to_defaults(struct weston_winfusion_backend_config *);
+static inline struct winfusion_head *
+        to_winfusion_head(const struct weston_head *);
+static inline struct winfusion_backend *
+        to_winfusion_backend(const struct weston_backend *);
+static inline struct winfusion_output *
+        to_winfusion_output(const struct weston_output *);
+static inline struct weston_winfusion_backend_api *
+        get_winfusion_backend_api(const struct weston_compositor *);
+
+WL_EXPORT int
+weston_backend_init(struct weston_compositor *compositor,
+                    struct weston_backend_config *config_base)
+{
+    struct winfusion_backend *backend;
+    struct weston_winfusion_backend_config config = {{ 0, }};
+
+    if (!config_base ||
+        config_base->struct_version != WESTON_WINFUSION_BACKEND_CONFIG_VERSION ||
+        config_base->struct_size > sizeof(struct weston_winfusion_backend_config)) {
+
+        weston_log("winfusion backend config structure is invalid.\n");
+        return -1;
+    }
+
+    if (!compositor->user_data) {
+        weston_log("winfusion backend needs user_data but got null.\n");
+        return -1;
+    }
+
+    if (((struct weston_winfusion_backend_api *) compositor->user_data)->magic !=
+            WESTON_WINFUSION_BACKEND_API_MAGIC) {
+        weston_log("user_data is not winfusion backend api.\n");
+        return -1;
+    }
+
+    config_init_to_defaults(&config);
+    memcpy(&config, config_base, config_base->struct_size);
+
+    if (!(backend = winfusion_backend_create(compositor, &config)))
+        return -1;
+
+    return 0;
+}
+
+static const struct weston_windowed_output_api winfusion_windowsed_output_api = {
+        winfusion_output_set_size,
+        winfusion_head_create,
+};
+
+static struct winfusion_backend *
+winfusion_backend_create(struct weston_compositor *compositor,
+                         struct weston_winfusion_backend_config *config)
+{
+    struct winfusion_backend *backend;
+    int ret;
+
+    if (!(backend = zalloc(sizeof(*backend))))
+        return NULL;
+
+    backend->compositor = compositor;
+    wl_list_insert(&compositor->backend_list, &backend->base.link);
+
+    backend->base.supported_presentation_clocks =
+            WESTON_PRESENTATION_CLOCKS_SOFTWARE;
+    backend->base.destroy = winfusion_backend_destroy;
+    backend->base.create_output = winfusion_output_create;
+
+    // TODO: support decorate here?
+
+    backend->formats_count = ARRAY_LENGTH(winfusion_pixel_formats);
+    backend->formats = pixel_format_get_array(
+            winfusion_pixel_formats, backend->formats_count);
+
+    if (config->refresh > 0)
+        backend->refresh = MIN(config->refresh, MAX_OUTPUT_REPAINT_REFRESH);
+    else
+        backend->refresh = DEFAULT_OUTPUT_REPAINT_REFRESH;
+
+    if (!compositor->renderer) {
+        if (config->renderer == WESTON_RENDERER_GL) {
+            const struct gl_renderer_display_options options = {
+                    .egl_platform = EGL_PLATFORM_ANDROID_KHR,
+                    .egl_native_display = EGL_DEFAULT_DISPLAY,
+                    .egl_surface_type = EGL_WINDOW_BIT,
+                    .formats = backend->formats,
+                    .formats_count = backend->formats_count
+            };
+
+            ret = weston_compositor_init_renderer(
+                    compositor,
+                    WESTON_RENDERER_GL,
+                    &options.base);
+        } else if (config->renderer == WESTON_RENDERER_PIXMAN) {
+            ret = weston_compositor_init_renderer(
+                    compositor, WESTON_RENDERER_PIXMAN, NULL);
+        } else if (config->renderer == WESTON_RENDERER_AUTO || config->renderer == WESTON_RENDERER_NOOP) {
+            ret = noop_renderer_init(compositor);
+        } else {
+            weston_log("Error: unsupported renderer: %d.\n", config->renderer);
+            ret = -1;
+        }
+
+        if (ret < 0)
+            goto err_free;
+
+        /* Support zwp_linux_explicit_synchronization_unstable_v1 to enable
+         * testing. */
+        if (linux_explicit_synchronization_setup(compositor) < 0)
+            weston_log("Error: initializing explicit "
+                       " synchronization support failed.\n");
+    }
+
+    if (winfusion_input_create(backend)) {
+        weston_log("Failed to create winfusion input.\n");
+        goto err_free;
+    }
+
+    ret = weston_plugin_api_register(
+            compositor,
+            WESTON_WINDOWED_OUTPUT_API_NAME_WINFUSION,
+            &winfusion_windowsed_output_api,
+            sizeof(winfusion_windowsed_output_api));
+
+    if (ret < 0) {
+        weston_log("Failed to registry output API.\n");
+        goto err_free;
+    }
+
+    return backend;
+
+err_free:
+    wl_list_remove(&backend->base.link);
+    free(backend);
+    return NULL;
+}
+
+static void winfusion_backend_destroy(struct weston_backend *backend_base)
+{
+    struct winfusion_backend *backend = to_winfusion_backend(backend_base);
+    struct weston_compositor *compositor = backend->compositor;
+    struct weston_head *head_base, *head_next;
+
+    winfusion_input_destroy(backend);
+
+    wl_list_remove(&backend->base.link);
+
+    wl_list_for_each_safe(head_base, head_next, &compositor->head_list,
+                          compositor_link) {
+        if (to_winfusion_head(head_base))
+            winfusion_head_destroy(head_base);
+    }
+
+    free(backend->formats);
+    free(backend);
+}
+
+static int winfusion_head_create(struct weston_backend *backend_base,
+        const char *name)
+{
+    struct winfusion_backend *backend = to_winfusion_backend(backend_base);
+    struct winfusion_head *head;
+
+    if (!name) {
+        weston_log("Head name can't be null.\n");
+        return -1;
+    }
+
+    if (!(head = zalloc(sizeof(*head))))
+        return -1;
+
+    weston_head_init(&head->base, name);
+    head->base.backend = &backend->base;
+
+    weston_head_set_connection_status(&head->base, true);
+    weston_compositor_add_head(backend->compositor, &head->base);
+
+    return 0;
+}
+
+static void winfusion_head_destroy(struct weston_head *head_base)
+{
+    struct winfusion_head *head = to_winfusion_head(head_base);
+
+    weston_head_release(&head->base);
+    free(head);
+}
+
+static struct weston_output *
+winfusion_output_create(struct weston_backend * backend_base, const char *name)
+{
+    struct winfusion_backend *backend = to_winfusion_backend(backend_base);
+    struct weston_compositor *compositor = backend->compositor;
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(compositor);
+    struct winfusion_output *output;
+
+    if (!name) {
+        weston_log("Output name con't be null.\n");
+        return NULL;
+    }
+
+    if (!(output = zalloc(sizeof(*output))))
+        return NULL;
+
+    weston_output_init(&output->base, compositor, name);
+
+    output->base.destroy = winfusion_output_destroy;
+    output->base.enable = winfusion_output_enable;
+    output->base.disable = winfusion_output_disable;
+    output->base.attach_head = NULL;
+    output->base.detach_head = NULL;
+
+    output->backend = backend;
+
+    weston_compositor_add_pending_output(&output->base, compositor);
+
+    if (api && api->notify_output_create)
+        api->notify_output_create(api->handle);
+
+    return &output->base;
+}
+
+static void winfusion_output_destroy(struct weston_output *output_base)
+{
+    struct winfusion_output *output = to_winfusion_output(output_base);
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(output_base->compositor);
+
+    winfusion_output_disable(&output->base);
+    weston_output_release(&output->base);
+
+    free(output);
+
+    if (api && api->notify_output_destroy)
+        api->notify_output_destroy(api->handle);
+}
+
+static int winfusion_output_enable(struct weston_output *output_base)
+{
+    struct winfusion_output *output = to_winfusion_output(output_base);
+    struct winfusion_backend *backend = output->backend;
+    struct wl_event_loop *loop = wl_display_get_event_loop(backend->compositor->wl_display);
+    int ret;
+
+    output->finish_frame_timer = wl_event_loop_add_timer(
+            loop, finish_frame_handler, output);
+    if (!output->finish_frame_timer) {
+        weston_log("Failed to add finish frame timer to event loop.\n");
+        return -1;
+    }
+
+    switch (backend->compositor->renderer->type) {
+        case WESTON_RENDERER_GL:
+            ret = winfusion_output_enable_gl(output);
+            if (ret < 0)
+                goto err_timer;
+            output->base.repaint = winfusion_output_repaint_gl;
+            break;
+        case WESTON_RENDERER_PIXMAN:
+            ret = winfusion_output_enable_pixman(output);
+            if (ret < 0)
+                goto err_timer;
+            output->base.repaint = winfusion_output_repaint_pixman;
+            break;
+        case WESTON_RENDERER_NOOP:
+            ret = 0;
+            break;
+        case WESTON_RENDERER_VULKAN:
+            weston_log("winfusion backend: vulkan renderer not supported\n");
+            ret = -1;
+            break;
+        case WESTON_RENDERER_AUTO:
+            unreachable("Cannot have auto renderer at runtime");
+    }
+
+    output->base.start_repaint_loop = winfusion_output_start_repaint_loop;
+    output->base.assign_planes = NULL;
+    output->base.set_backlight = NULL;
+    output->base.set_dpms = NULL;
+    output->base.switch_mode = NULL;
+
+    return 0;
+
+err_timer:
+    wl_event_source_remove(output->finish_frame_timer);
+    output->finish_frame_timer = NULL;
+    return -1;
+}
+
+static int winfusion_output_enable_pixman(struct winfusion_output *output)
+{
+    const struct pixman_renderer_output_options options = {
+            .use_shadow = false,
+            .fb_size = {
+                    .width = output->base.current_mode->width,
+                    .height = output->base.current_mode->height
+            },
+            .format = pixel_format_get_info(winfusion_pixel_formats[0])
+    };
+    const struct weston_renderer *renderer = output->base.compositor->renderer;
+
+    if (renderer->pixman->output_create(&output->base, &options) < 0) {
+        weston_log("Failed to create pixman renderer for output\n");
+        return -1;
+    }
+
+    output->render_buffer =
+            renderer->create_renderbuffer(&output->base, options.format,
+                                          NULL, 0, NULL, NULL);
+    if (!output->render_buffer)
+        goto err_renderer;
+
+    return 0;
+
+err_renderer:
+    renderer->pixman->output_destroy(&output->base);
+
+    return -1;
+}
+
+static void
+winfusion_output_release_gl_ahb(struct winfusion_output *output)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        if (output->gl_ahb_rb[i]) {
+            output->base.compositor->renderer->destroy_renderbuffer(
+                    output->gl_ahb_rb[i]);
+            output->gl_ahb_rb[i] = NULL;
+        }
+        if (output->gl_ahb[i]) {
+            AHardwareBuffer_release(output->gl_ahb[i]);
+            output->gl_ahb[i] = NULL;
+        }
+    }
+    free(output->gl_read_pixels);
+    output->gl_read_pixels = NULL;
+    output->render_buffer = NULL;
+    output->gl_ahb_draw = 0;
+    output->gl_ahb_stride = 0;
+    output->gl_use_ahb = false;
+    output->gl_use_gpu_direct = false;
+}
+
+static int winfusion_output_enable_gl_ahb(struct winfusion_output *output)
+{
+    const struct weston_mode *mode = output->base.current_mode;
+    const struct weston_renderer *renderer = output->base.compositor->renderer;
+    AHardwareBuffer_Desc desc = {};
+    int i;
+
+    const struct gl_renderer_fbo_options fbo_options = {
+            .fb_size = {
+                    .width = mode->width,
+                    .height = mode->height,
+            },
+            .area = {
+                    .x = 0,
+                    .y = 0,
+                    .width = mode->width,
+                    .height = mode->height,
+            },
+    };
+
+    if (!renderer->gl->output_fbo_create)
+        return -1;
+
+    if (renderer->gl->output_fbo_create(&output->base, &fbo_options) < 0) {
+        weston_log("Failed to create gl FBO output state\n");
+        return -1;
+    }
+
+    /* 1) GPU-direct: AHB as FBO color attachment (no glReadPixels). */
+    if (renderer->gl->create_ahb_renderbuffer) {
+        desc.width = mode->width;
+        desc.height = mode->height;
+        desc.layers = 1;
+        desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        desc.usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+
+        for (i = 0; i < 2; i++) {
+            if (AHardwareBuffer_allocate(&desc, &output->gl_ahb[i])) {
+                weston_log("Failed to allocate GL AHardwareBuffer[%d]\n", i);
+                goto gpu_fail;
+            }
+            output->gl_ahb_rb[i] =
+                    renderer->gl->create_ahb_renderbuffer(&output->base,
+                                                          output->gl_ahb[i]);
+            if (!output->gl_ahb_rb[i]) {
+                weston_log("Failed to create AHB FBO renderbuffer[%d]\n", i);
+                goto gpu_fail;
+            }
+        }
+
+        output->gl_ahb_draw = 0;
+        output->render_buffer = output->gl_ahb_rb[0];
+        output->gl_use_ahb = true;
+        output->gl_use_gpu_direct = true;
+        weston_log("GL output using GPU-direct AHardwareBuffer present\n");
+        return 0;
+
+gpu_fail:
+        winfusion_output_release_gl_ahb(output);
+        weston_log("GPU-direct AHB unavailable, trying readback path\n");
+        /* FBO output state from the first output_fbo_create remains valid. */
+    }
+
+    /* 2) Fallback: FBO + glReadPixels into AHB. */
+    {
+        const struct pixel_format_info *format =
+                pixel_format_get_info(DRM_FORMAT_ARGB8888);
+
+        desc = (AHardwareBuffer_Desc){
+                .width = mode->width,
+                .height = mode->height,
+                .layers = 1,
+                .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+                .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                         AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+                         AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+        };
+        if (!format)
+            goto err;
+        if (AHardwareBuffer_allocate(&desc, &output->gl_ahb[0]))
+            goto err;
+        AHardwareBuffer_describe(output->gl_ahb[0], &desc);
+        output->gl_ahb_stride = desc.stride;
+        output->gl_read_pixels =
+                calloc((size_t) mode->width * mode->height, sizeof(uint32_t));
+        if (!output->gl_read_pixels)
+            goto err;
+        output->gl_ahb_rb[0] = renderer->create_renderbuffer(
+                &output->base, format, output->gl_read_pixels,
+                (int) mode->width * 4, NULL, NULL);
+        if (!output->gl_ahb_rb[0])
+            goto err;
+
+        output->render_buffer = output->gl_ahb_rb[0];
+        output->gl_ahb_draw = 0;
+        output->gl_use_ahb = true;
+        output->gl_use_gpu_direct = false;
+        weston_log("GL output using AHardwareBuffer present (readback)\n");
+        return 0;
+    }
+
+err:
+    winfusion_output_release_gl_ahb(output);
+    renderer->gl->output_destroy(&output->base);
+    return -1;
+}
+
+static int winfusion_output_enable_gl(struct winfusion_output *output)
+{
+    /*
+     * Use offscreen FBO + AHardwareBuffer present only. Sharing the same
+     * Android Surface with Java GLSurfaceView for window-GL is unsafe
+     * (EGL already-connected). Window path can return later as a
+     * separate mode that pauses the Java renderer.
+     */
+    if (winfusion_output_enable_gl_ahb(output) == 0)
+        return 0;
+
+    weston_log("Failed to enable GL unified AHardwareBuffer present\n");
+    return -1;
+}
+
+static int winfusion_output_disable(struct weston_output *output_base)
+{
+    struct winfusion_output *output = to_winfusion_output(output_base);
+    struct winfusion_backend *backend;
+
+    if (!output->base.enabled)
+        return 0;
+
+    backend = output->backend;
+
+    if (output->finish_frame_timer) {
+        wl_event_source_remove(output->finish_frame_timer);
+        output->finish_frame_timer = NULL;
+    }
+
+    switch (backend->compositor->renderer->type) {
+        case WESTON_RENDERER_GL:
+            winfusion_output_disable_gl(output);
+            break;
+        case WESTON_RENDERER_PIXMAN:
+            winfusion_output_disable_pixman(output);
+            break;
+        case WESTON_RENDERER_NOOP:
+            break;
+        case WESTON_RENDERER_VULKAN:
+            unreachable("vulkan renderer cannot be enabled with winfusion backend");
+        case WESTON_RENDERER_AUTO:
+            unreachable("cannot have auto renderer at runtime");
+    }
+
+    return 0;
+}
+
+static void winfusion_output_disable_pixman(struct winfusion_output *output)
+{
+    struct weston_renderer *renderer = output->base.compositor->renderer;
+
+    renderer->destroy_renderbuffer(output->render_buffer);
+    output->render_buffer = NULL;
+    renderer->pixman->output_destroy(&output->base);
+}
+
+static void winfusion_output_disable_gl(struct winfusion_output *output)
+{
+    struct weston_compositor *compositor = output->base.compositor;
+    const struct weston_renderer *renderer = compositor->renderer;
+
+    winfusion_output_release_gl_ahb(output);
+    renderer->gl->output_destroy(&output->base);
+}
+
+static int
+winfusion_output_set_size(struct weston_output *output_base, int width, int height)
+{
+    struct winfusion_output *output = to_winfusion_output(output_base);
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(output_base->compositor);
+    struct weston_head *head_base;
+    int output_width, output_height;
+
+    if (!output)
+        return -1;
+
+    wl_list_for_each(head_base, &output->base.head_list, output_link) {
+        weston_head_set_monitor_strings(head_base, WINFUSION_HEAD_MAKE,
+                                        WINFUSION_HEAD_MODEL, NULL);
+        weston_head_set_physical_size(
+                head_base, width, height);
+    }
+
+    output_width = width * output->base.current_scale;
+    output_height = height * output->base.current_scale;
+
+    output->mode.flags = WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED;
+    output->mode.width = output_width;
+    output->mode.height = output_height;
+    output->mode.refresh = output->backend->refresh;
+    wl_list_insert(&output->base.mode_list, &output->mode.link);
+
+    output->base.current_mode = &output->mode;
+    weston_output_copy_native_mode(&output->base, &output->mode);
+    output->base.native_scale = output->base.current_scale;
+
+    return 0;
+}
+
+static int winfusion_output_start_repaint_loop(struct weston_output *output_base)
+{
+    struct timespec ts;
+
+    weston_compositor_read_presentation_clock(output_base->compositor, &ts);
+    weston_output_finish_frame(output_base, &ts,
+                               WP_PRESENTATION_FEEDBACK_INVALID);
+
+    return 0;
+}
+
+static int winfusion_output_repaint_pixman(struct weston_output *output_base)
+{
+    struct winfusion_output *output = to_winfusion_output(output_base);
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(output_base->compositor);
+    struct weston_compositor *compositor;
+    const struct pixman_renderer_interface *pixman;
+    weston_renderbuffer_t render_buffer;
+    pixman_region32_t damage;
+    AHardwareBuffer *buffer;
+    bool ready;
+
+    compositor = output->base.compositor;
+    pixman = compositor->renderer->pixman;
+    render_buffer = output->render_buffer;
+
+    pixman_region32_init(&damage);
+
+    weston_output_flush_damage_for_primary_plane(output_base, &damage);
+
+    compositor->renderer->repaint_output(output_base, &damage, render_buffer);
+
+    pixman_region32_fini(&damage);
+
+    buffer = pixman->renderbuffer_get_ahb(render_buffer);
+    ready = pixman->renderbuffer_release_image(render_buffer);
+    weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
+
+    if (buffer && ready && api) {
+        if (api->notify_output_repaint_buffer)
+            api->notify_output_repaint_buffer(api->handle, buffer);
+        else if (api->notify_output_repaint_pixman)
+            api->notify_output_repaint_pixman(api->handle, buffer);
+    }
+
+    return 0;
+}
+
+static void
+winfusion_copy_bgra_to_ahb(void *dst, uint32_t dst_stride_px,
+                           const uint32_t *src, uint32_t width, uint32_t height)
+{
+    uint32_t y, x;
+
+    for (y = 0; y < height; y++) {
+        uint32_t *drow = (uint32_t *) ((uint8_t *) dst +
+                                       (size_t) y * dst_stride_px * 4);
+        const uint32_t *srow = src + (size_t) y * width;
+
+        for (x = 0; x < width; x++) {
+            uint32_t p = srow[x];
+            drow[x] = ((p & 0x00ff0000) >> 16) |
+                      (p & 0x0000ff00) |
+                      ((p & 0x000000ff) << 16) |
+                      (p & 0xff000000);
+        }
+    }
+}
+
+static int winfusion_output_repaint_gl(struct weston_output *output_base)
+{
+    struct winfusion_output *output = to_winfusion_output(output_base);
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(output_base->compositor);
+    struct weston_compositor *compositor;
+    weston_renderbuffer_t render_buffer = NULL;
+    AHardwareBuffer *present_ahb = NULL;
+    pixman_region32_t damage;
+    int draw;
+
+    compositor = output->base.compositor;
+
+    pixman_region32_init(&damage);
+    weston_output_flush_damage_for_primary_plane(output_base, &damage);
+
+    if (output->gl_use_ahb && output->gl_use_gpu_direct) {
+        draw = output->gl_ahb_draw;
+        render_buffer = output->gl_ahb_rb[draw];
+        compositor->renderer->repaint_output(output_base, &damage,
+                                             render_buffer);
+        glFinish();
+        present_ahb = output->gl_ahb[draw];
+        output->gl_ahb_draw = 1 - draw;
+        output->render_buffer = output->gl_ahb_rb[output->gl_ahb_draw];
+    } else if (output->gl_use_ahb && output->render_buffer &&
+               output->gl_read_pixels) {
+        render_buffer = output->render_buffer;
+        compositor->renderer->repaint_output(output_base, &damage,
+                                             render_buffer);
+        {
+            void *dst = NULL;
+            int ret = AHardwareBuffer_lock(
+                    output->gl_ahb[0],
+                    AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+                    -1, NULL, &dst);
+            if (!ret && dst) {
+                winfusion_copy_bgra_to_ahb(
+                        dst, output->gl_ahb_stride,
+                        output->gl_read_pixels,
+                        (uint32_t) output->base.current_mode->width,
+                        (uint32_t) output->base.current_mode->height);
+                AHardwareBuffer_unlock(output->gl_ahb[0], NULL);
+                present_ahb = output->gl_ahb[0];
+            }
+        }
+    } else {
+        compositor->renderer->repaint_output(output_base, &damage, NULL);
+    }
+
+    pixman_region32_fini(&damage);
+    weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
+
+    if (present_ahb && api) {
+        if (api->notify_output_repaint_buffer)
+            api->notify_output_repaint_buffer(api->handle, present_ahb);
+        else if (api->notify_output_repaint_pixman)
+            api->notify_output_repaint_pixman(api->handle, present_ahb);
+    }
+
+    return 0;
+}
+
+static int winfusion_input_create(struct winfusion_backend *backend)
+{
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(backend->compositor);
+    struct xkb_keymap *keymap = NULL;
+    struct xkb_rule_names rules = {0};
+    struct weston_seat* seat = &backend->winfusion_seat;
+
+    // init seat for input
+    weston_seat_init(seat, backend->compositor, WINFUSION_SEAT_NAME);
+
+    // update xkb rules
+    if (!api || !api->update_xkb_rules)
+        goto error_free;
+
+    if (!api->update_xkb_rules(api->handle, &rules.rules, &rules.model, &rules.layout)) {
+        weston_log("Failed to update xkb rules.\n");
+        goto error_free;
+    }
+
+    // init keyboard
+    if (!(keymap = xkb_keymap_new_from_names(
+            backend->compositor->xkb_context,
+            &rules,
+            XKB_KEYMAP_COMPILE_NO_FLAGS))) {
+        weston_log("Faild to get keymap.\n");
+        goto error_free;
+    }
+
+    if (weston_seat_init_keyboard(seat, keymap)) {
+        weston_log("Failed to init keyboard for winfusion seat.\n");
+        goto error_free;
+    }
+
+    xkb_keymap_unref(keymap);
+
+    // init pointer
+    if (weston_seat_init_pointer(seat)) {
+        weston_log("Failed to init pointer for winfusion seat.\n");
+        goto error_free;
+    }
+
+    // init touch
+    if (weston_seat_init_touch(seat)) {
+        weston_log("Failed to init touch for winfusion seat.\n");
+        goto error_free;
+    }
+
+    if (!(backend->winfusion_touch_device = weston_touch_create_touch_device(
+            seat->touch_state, WINFUSION_TOUCH_DEVICE_PATH, NULL, NULL, NULL))) {
+        weston_log("Failed to create touch device.\n");
+        goto error_free;
+    }
+
+    // setup backend side api
+    api->input_touch = winfusion_input_touch;
+    api->input_keyboard = winfusion_input_keyboard;
+    api->input_pointer = winfusion_input_pointer;
+    api->input_button = winfusion_input_button;
+    api->input_axis = winfusion_input_axis;
+
+    return 0;
+
+error_free:
+    if (backend->winfusion_touch_device) {
+        weston_touch_device_destroy(backend->winfusion_touch_device);
+        backend->winfusion_touch_device = NULL;
+    }
+
+    weston_seat_release(&backend->winfusion_seat);
+
+    return -1;
+}
+
+static void winfusion_input_destroy(struct winfusion_backend *backend)
+{
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(backend->compositor);
+
+    weston_touch_device_destroy(backend->winfusion_touch_device);
+    weston_seat_release(&backend->winfusion_seat);
+
+    // detach backend side api
+    if (api) {
+        api->input_touch = NULL;
+        api->input_keyboard = NULL;
+        api->input_pointer = NULL;
+        api->input_button = NULL;
+        api->input_axis = NULL;
+    }
+}
+
+void winfusion_input_touch(const struct weston_backend *backend_base, int touchId,
+        int touchType, float x, float y)
+{
+    struct winfusion_backend *backend = to_winfusion_backend(backend_base);
+    struct weston_touch_event event;
+    struct timespec ts;
+    struct weston_coord_global pos;
+    struct weston_coord_global *pos_p;
+
+    pos.c.x = x;
+    pos.c.y = y;
+
+    weston_compositor_get_time(&ts);
+
+    if (touchType == WL_TOUCH_UP)
+        pos_p = NULL;
+    else
+        pos_p = &pos;
+
+    weston_touch_event_init(&event, &ts, &backend->winfusion_seat,
+                            backend->winfusion_touch_device,
+                            touchType, touchId, pos_p);
+    notify_touch(&event);
+    notify_touch_frame(backend->winfusion_touch_device);
+}
+
+void winfusion_input_keyboard(const struct weston_backend *backend_base,
+        int keyCode, int keyState)
+{
+    struct winfusion_backend *backend = to_winfusion_backend(backend_base);
+    struct weston_key_event event;
+    struct timespec ts;
+
+    weston_compositor_get_time(&ts);
+
+    weston_key_event_init(&event, &ts, &backend->winfusion_seat,
+                          keyCode, keyState, STATE_UPDATE_AUTOMATIC);
+    notify_key(&event);
+}
+
+void winfusion_input_pointer(const struct weston_backend *backend_base,
+        int pointerType, float x, float y)
+{
+    struct winfusion_backend *backend = to_winfusion_backend(backend_base);
+    struct weston_pointer_motion_event motionEvent;
+    struct timespec ts;
+    struct weston_coord_global pos;
+    struct weston_coord rel;
+    uint32_t mask = 0;
+
+    pos.c.x = x;
+    pos.c.y = y;
+    rel.x = x;
+    rel.y = y;
+    weston_compositor_get_time(&ts);
+
+    if (pointerType == WESTON_POINTER_MOTION_ABS) {
+        mask = WESTON_POINTER_MOTION_ABS;
+    } else if (pointerType == WESTON_POINTER_MOTION_REL) {
+        mask = WESTON_POINTER_MOTION_REL;
+    }
+
+    weston_pointer_motion_event_init(&motionEvent, &ts,
+                                     &backend->winfusion_seat, mask,
+                                     &pos, &rel, NULL);
+    notify_motion(&motionEvent);
+    notify_pointer_frame(&backend->winfusion_seat);
+}
+
+void winfusion_input_button(const struct weston_backend *backend_base,
+        int buttonCode, int buttonState)
+{
+    struct winfusion_backend *backend = to_winfusion_backend(backend_base);
+    struct weston_pointer_button_event event;
+    struct timespec ts;
+
+    weston_compositor_get_time(&ts);
+
+    weston_pointer_button_event_init(&event, &ts, &backend->winfusion_seat,
+                                     buttonCode, buttonState);
+    notify_button(&event);
+    notify_pointer_frame(&backend->winfusion_seat);
+}
+
+void winfusion_input_axis(const struct weston_backend *backend_base, int axisType,
+        float value, bool hasDiscrete, int discrete)
+{
+    struct winfusion_backend *backend = to_winfusion_backend(backend_base);
+    struct weston_pointer_axis_event axisEvent;
+    struct timespec ts;
+
+    weston_compositor_get_time(&ts);
+
+    weston_pointer_axis_event_init(&axisEvent, &ts, &backend->winfusion_seat,
+                                   axisType, value, hasDiscrete, discrete);
+    notify_axis(&axisEvent);
+    notify_pointer_frame(&backend->winfusion_seat);
+}
+
+static void config_init_to_defaults(struct weston_winfusion_backend_config *config)
+{
+    config->refresh = DEFAULT_OUTPUT_REPAINT_REFRESH;
+}
+
+static int finish_frame_handler(void *data)
+{
+    struct winfusion_output *output = data;
+
+    weston_output_finish_frame_from_timer(&output->base);
+
+    return 1;
+}
+
+static inline struct winfusion_head *
+to_winfusion_head(const struct weston_head *head_base)
+{
+    if (head_base->backend->destroy != winfusion_backend_destroy)
+        return NULL;
+    return container_of(head_base, struct winfusion_head, base);
+}
+
+static inline struct winfusion_backend *
+to_winfusion_backend(const struct weston_backend *backend_base)
+{
+    return container_of(backend_base, struct winfusion_backend, base);
+}
+
+static inline struct winfusion_output *
+to_winfusion_output(const struct weston_output *output_base)
+{
+    return container_of(output_base, struct winfusion_output, base);
+}
+
+static inline struct weston_winfusion_backend_api *
+get_winfusion_backend_api(const struct weston_compositor *compositor_base)
+{
+    return (struct weston_winfusion_backend_api *) compositor_base->user_data;
+}
