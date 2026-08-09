@@ -728,6 +728,12 @@ gl_renderer_setup_egl_client_extensions(struct gl_renderer *gr)
 			return 0;
 		platform = "surfaceless";
 		break;
+#ifdef EGL_PLATFORM_ANDROID_KHR
+	case EGL_PLATFORM_ANDROID_KHR:
+		/* The Android EGL implementation provides the platform
+		 * natively; EXT_platform_base is already required above. */
+		return 0;
+#endif
 	default:
 		unreachable("bad EGL platform enum");
 		return -1;

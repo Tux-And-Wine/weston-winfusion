@@ -28,8 +28,16 @@
 
 /* GLSL version 1.00 ES, defined in gl-shaders.c */
 
-/* For annotating shader compile-time constant arguments */
+/* For annotating shader compile-time constant arguments.
+ *
+ * The shader is always compiled as GLSL ES 1.00 (#version 100) even when
+ * the GL context is ES 3.x (see gl-shaders.c). GLSL ES 1.00 does not allow
+ * const-qualified function parameters, so parameter annotations must use
+ * an empty macro. Top-level global const declarations are fine and keep
+ * the compiler's constant-folding hints.
+ */
 #define compile_const const
+#define param_const
 
 /*
  * Enumeration of shader variants, must match enum gl_shader_texture_variant.
@@ -101,13 +109,10 @@ compile_const bool c_need_swizzle_idx = DEF_NEED_SWIZZLE_IDX;
 compile_const bool c_input_is_premult = DEF_INPUT_IS_PREMULT;
 compile_const bool c_tint = DEF_TINT;
 compile_const bool c_wireframe = DEF_WIREFRAME;
-compile_const bool c_need_color_pipeline =
-	c_color_pre_curve != SHADER_COLOR_CURVE_IDENTITY ||
-	c_color_mapping != SHADER_COLOR_MAPPING_IDENTITY ||
-	c_color_post_curve != SHADER_COLOR_CURVE_IDENTITY;
-compile_const bool c_need_straight_alpha =
-	c_need_color_pipeline ||
-	c_color_effect == SHADER_COLOR_EFFECT_INVERSION;
+/* GLSL ES 1.00 rejects global variables with expression initializers.
+ * These are computed at runtime from the compile-time constants above. */
+bool c_need_color_pipeline;
+bool c_need_straight_alpha;
 
 uniform HIGHPRECISION mat3 yuv_coefficients;
 uniform HIGHPRECISION vec3 yuv_offsets;
@@ -261,20 +266,21 @@ sample_input_texture()
  * The scale and offset are precomputed to achieve this mapping.
  */
 float
-sample_lut_1d(const lut_2d_t lut, float x, compile_const int row)
+sample_lut_1d(HIGHPRECISION sampler2D lut, vec2 scale_offset,
+	      float x, int row)
 {
-	float tx = x * lut.scale_offset.s + lut.scale_offset.t;
+	float tx = x * scale_offset.s + scale_offset.t;
 	float ty = (float(row) + 0.5) / 4.0;
 
-	return texture2D(lut.lut_2d, vec2(tx, ty)).x;
+	return texture2D(lut, vec2(tx, ty)).x;
 }
 
 vec3
-sample_lut_3x1d(const lut_2d_t lut, vec3 color)
+sample_lut_3x1d(HIGHPRECISION sampler2D lut, vec2 scale_offset, vec3 color)
 {
-	return vec3(sample_lut_1d(lut, color.r, 0),
-		    sample_lut_1d(lut, color.g, 1),
-		    sample_lut_1d(lut, color.b, 2));
+	return vec3(sample_lut_1d(lut, scale_offset, color.r, 0),
+		    sample_lut_1d(lut, scale_offset, color.g, 1),
+		    sample_lut_1d(lut, scale_offset, color.b, 2));
 }
 
 vec3
@@ -283,72 +289,96 @@ lut_texcoord(vec3 pos, vec2 scale_offset)
 	return pos * scale_offset.s + scale_offset.t;
 }
 
-struct gabcd_t {
-	float g, a, b, c, d;
-	bool clamp;
-};
-
-gabcd_t
-unpack_params(const parametric_curve_t par, compile_const int chan)
+float
+linpow(float x, float g, float a, float b, float c, float d)
 {
+	/* See WESTON_COLOR_CURVE_PARAMETRIC_TYPE_LINPOW for details about LINPOW. */
+
+	if (x >= d)
+		return pow((a * x) + b, g);
+
+	return c * x;
+}
+
+float
+sample_linpow(float params[MAX_CURVESET_PARAMS], bool must_clamp,
+	      float x, int color_channel)
+{
+	float g, a, b, c, d;
+
 	/*
 	 * For each color channel we have MAX_CURVE_PARAMS parameters.
 	 * The parameters for the three curves are stored in RGB order.
 	 */
-	return gabcd_t(
-		par.params[0 + chan * MAX_CURVE_PARAMS],
-		par.params[1 + chan * MAX_CURVE_PARAMS],
-		par.params[2 + chan * MAX_CURVE_PARAMS],
-		par.params[3 + chan * MAX_CURVE_PARAMS],
-		par.params[4 + chan * MAX_CURVE_PARAMS],
-		par.clamped_input
-	);
-}
+	g = params[0 + color_channel * MAX_CURVE_PARAMS];
+	a = params[1 + color_channel * MAX_CURVE_PARAMS];
+	b = params[2 + color_channel * MAX_CURVE_PARAMS];
+	c = params[3 + color_channel * MAX_CURVE_PARAMS];
+	d = params[4 + color_channel * MAX_CURVE_PARAMS];
 
-float
-linpow(const gabcd_t p, float x)
-{
-	/* See WESTON_COLOR_CURVE_PARAMETRIC_TYPE_LINPOW for details about LINPOW. */
-	if (p.clamp)
+	if (must_clamp)
 		x = clamp(x, 0.0, 1.0);
 
 	/* We use mirroring for negative input values. */
-	float abs_x = abs(x);
-	if (abs_x >= p.d)
-		return sign(x) * pow((p.a * abs_x) + p.b, p.g);
+	if (x < 0.0)
+		return -linpow(-x, g, a, b, c, d);
 
-	return p.c * x;
+	return linpow(x, g, a, b, c, d);
 }
 
 vec3
-sample_linpow_vec3(const parametric_curve_t par, vec3 color)
+sample_linpow_vec3(float params[MAX_CURVESET_PARAMS], bool must_clamp,
+		   vec3 color)
 {
-	return vec3(linpow(unpack_params(par, 0), color.r),
-		    linpow(unpack_params(par, 1), color.g),
-		    linpow(unpack_params(par, 2), color.b));
+	return vec3(sample_linpow(params, must_clamp, color.r, 0),
+		    sample_linpow(params, must_clamp, color.g, 1),
+		    sample_linpow(params, must_clamp, color.b, 2));
 }
 
 float
-powlin(const gabcd_t p, float x)
+powlin(float x, float g, float a, float b, float c, float d)
 {
 	/* See WESTON_COLOR_CURVE_PARAMETRIC_TYPE_POWLIN for details about POWLIN. */
-	if (p.clamp)
+
+	if (x >= d)
+		return a * pow(x, g) + b;
+
+	return c * x;
+}
+
+float
+sample_powlin(float params[MAX_CURVESET_PARAMS], bool must_clamp,
+	      float x, int color_channel)
+{
+	float g, a, b, c, d;
+
+	/*
+	 * For each color channel we have MAX_CURVE_PARAMS parameters.
+	 * The parameters for the three curves are stored in RGB order.
+	 */
+	g = params[0 + color_channel * MAX_CURVE_PARAMS];
+	a = params[1 + color_channel * MAX_CURVE_PARAMS];
+	b = params[2 + color_channel * MAX_CURVE_PARAMS];
+	c = params[3 + color_channel * MAX_CURVE_PARAMS];
+	d = params[4 + color_channel * MAX_CURVE_PARAMS];
+
+	if (must_clamp)
 		x = clamp(x, 0.0, 1.0);
 
 	/* We use mirroring for negative input values. */
-	float abs_x = abs(x);
-	if (abs_x >= p.d)
-		return sign(x) * (p.a * pow(abs_x, p.g) + p.b);
+	if (x < 0.0)
+		return -powlin(-x, g, a, b, c, d);
 
-	return p.c * x;
+	return powlin(x, g, a, b, c, d);
 }
 
 vec3
-sample_powlin_vec3(const parametric_curve_t par, vec3 color)
+sample_powlin_vec3(float params[MAX_CURVESET_PARAMS], bool must_clamp,
+		   vec3 color)
 {
-	return vec3(powlin(unpack_params(par, 0), color.r),
-		    powlin(unpack_params(par, 1), color.g),
-		    powlin(unpack_params(par, 2), color.b));
+	return vec3(sample_powlin(params, must_clamp, color.r, 0),
+		    sample_powlin(params, must_clamp, color.g, 1),
+		    sample_powlin(params, must_clamp, color.b, 2));
 }
 
 float
@@ -388,7 +418,7 @@ perceptual_quantizer_inverse(float x)
 }
 
 float
-sample_perceptual_quantizer(compile_const bool inverse, float x)
+sample_perceptual_quantizer(bool inverse, float x)
 {
 	/* PQ and its inverse are only defined for input values in this range. */
 	x = clamp(x, 0.0, 1.0);
@@ -400,7 +430,7 @@ sample_perceptual_quantizer(compile_const bool inverse, float x)
 }
 
 vec3
-sample_perceptual_quantizer_vec3(compile_const bool inverse, vec3 color)
+sample_perceptual_quantizer_vec3(bool inverse, vec3 color)
 {
 	return vec3(sample_perceptual_quantizer(inverse, color.r),
 		    sample_perceptual_quantizer(inverse, color.g),
@@ -408,19 +438,18 @@ sample_perceptual_quantizer_vec3(compile_const bool inverse, vec3 color)
 }
 
 vec3
-color_curve(compile_const int curve_type,
-	    const lut_2d_t lut,
-	    const parametric_curve_t par,
-	    vec3 color)
+apply_color_curve(int curve_type, HIGHPRECISION sampler2D lut,
+		  vec2 scale_offset, float params[MAX_CURVESET_PARAMS],
+		  bool must_clamp, vec3 color)
 {
 	if (curve_type == SHADER_COLOR_CURVE_IDENTITY) {
 		return color;
 	} else if (curve_type == SHADER_COLOR_CURVE_LUT_3x1D) {
-		return sample_lut_3x1d(lut, color);
+		return sample_lut_3x1d(lut, scale_offset, color);
 	} else if (curve_type == SHADER_COLOR_CURVE_LINPOW) {
-		return sample_linpow_vec3(par, color);
+		return sample_linpow_vec3(params, must_clamp, color);
 	} else if (curve_type == SHADER_COLOR_CURVE_POWLIN) {
-		return sample_powlin_vec3(par, color);
+		return sample_powlin_vec3(params, must_clamp, color);
 	} else if (curve_type == SHADER_COLOR_CURVE_PQ) {
 		return sample_perceptual_quantizer_vec3(false, /* not inverse */
 							color);
@@ -428,7 +457,7 @@ color_curve(compile_const int curve_type,
 		return sample_perceptual_quantizer_vec3(true, /* inverse */
 							color);
 	} else {
-		/* Never reached, bad c_color_pre_curve. */
+		/* Never reached, bad curve type. */
 		return vec3(1.0, 0.3, 1.0);
 	}
 }
@@ -460,11 +489,19 @@ color_mapping(vec3 color)
 vec4
 color_pipeline(vec4 color)
 {
-	color.rgb = color_curve(c_color_pre_curve, color_pre_curve_lut,
-				color_pre_curve_par, color.rgb);
+	color.rgb = apply_color_curve(c_color_pre_curve,
+				      color_pre_curve_lut.lut_2d,
+				      color_pre_curve_lut.scale_offset,
+				      color_pre_curve_par.params,
+				      color_pre_curve_par.clamped_input,
+				      color.rgb);
 	color.rgb = color_mapping(color.rgb);
-	color.rgb = color_curve(c_color_post_curve, color_post_curve_lut,
-				color_post_curve_par, color.rgb);
+	color.rgb = apply_color_curve(c_color_post_curve,
+				      color_post_curve_lut.lut_2d,
+				      color_post_curve_lut.scale_offset,
+				      color_post_curve_par.params,
+				      color_post_curve_par.clamped_input,
+				      color.rgb);
 
 	return color;
 }
@@ -578,6 +615,14 @@ main()
 	vec4 src;
 	vec4 dst;
 
+	c_need_color_pipeline =
+		c_color_pre_curve != SHADER_COLOR_CURVE_IDENTITY ||
+		c_color_mapping != SHADER_COLOR_MAPPING_IDENTITY ||
+		c_color_post_curve != SHADER_COLOR_CURVE_IDENTITY;
+	c_need_straight_alpha =
+		c_need_color_pipeline ||
+		c_color_effect == SHADER_COLOR_EFFECT_INVERSION;
+
 	/* Always alpha pre-multiplied. */
 	src = fragment_input_color_premult();
 
@@ -587,8 +632,12 @@ main()
 	* alpha otherwise.
 	 */
 	dst = gl_LastFragData[0];
-	dst.rgb = color_curve(c_fb_fetch_curve, fb_fetch_curve_lut,
-			      fb_fetch_curve_par, dst.rgb);
+	dst.rgb = apply_color_curve(c_fb_fetch_curve,
+				    fb_fetch_curve_lut.lut_2d,
+				    fb_fetch_curve_lut.scale_offset,
+				    fb_fetch_curve_par.params,
+				    fb_fetch_curve_par.clamped_input,
+				    dst.rgb);
 
 	if (c_fb_alpha_encoding == SHADER_FB_ALPHA_PREMULT) {
 		/* glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); */
@@ -603,8 +652,12 @@ main()
 			dst.rgb /= dst.a;
 	}
 
-	dst.rgb = color_curve(c_fb_store_curve, fb_store_curve_lut,
-			      fb_store_curve_par, dst.rgb);
+	dst.rgb = apply_color_curve(c_fb_store_curve,
+				    fb_store_curve_lut.lut_2d,
+				    fb_store_curve_lut.scale_offset,
+				    fb_store_curve_par.params,
+				    fb_store_curve_par.clamped_input,
+				    dst.rgb);
 
 	gl_FragColor = dst;
 }

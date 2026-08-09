@@ -30,6 +30,10 @@
 #include "libweston-internal.h"
 #include "pixman.h"
 
+#ifdef __WINFUSION__
+#include <android/hardware_buffer.h>
+#endif
+
 int
 pixman_renderer_init(struct weston_compositor *ec);
 
@@ -46,4 +50,8 @@ struct pixman_renderer_interface {
 	int (*output_create)(struct weston_output *output,
 			     const struct pixman_renderer_output_options *options);
 	void (*output_destroy)(struct weston_output *output);
+#ifdef __WINFUSION__
+	AHardwareBuffer *(*renderbuffer_get_ahb)(weston_renderbuffer_t renderbuffer);
+	bool (*renderbuffer_release_image)(weston_renderbuffer_t renderbuffer);
+#endif
 };

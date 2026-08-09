@@ -45,6 +45,10 @@ abort_oom_if_null(void *p)
 	if (p)
 		return p;
 
+#ifdef __ANDROID__
+	const char* program_invocation_short_name = getprogname();
+#endif
+
 	written = write(STDERR_FILENO, program_invocation_short_name,
 		        strlen(program_invocation_short_name));
 	written = write(STDERR_FILENO, oommsg, strlen(oommsg));
