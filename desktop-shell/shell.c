@@ -3881,13 +3881,13 @@ weston_view_set_initial_position(struct weston_view *view,
 				 struct desktop_shell *shell)
 {
 	struct weston_compositor *compositor = shell->compositor;
-	int32_t range_x, range_y;
-	int32_t x, y;
 	struct weston_output *output, *target_output = NULL;
 	struct shell_output *shoutput;
 	struct weston_seat *seat;
 	pixman_rectangle32_t area;
 	struct weston_coord_global pos;
+	struct shell_surface *shsurf;
+	const char *app_id;
 
 	/* As a heuristic place the new window on the same output as the
 	 * pointer. Falling back to the output containing 0, 0.
@@ -3918,26 +3918,35 @@ weston_view_set_initial_position(struct weston_view *view,
 		return;
 	}
 
-	/* Valid range within output where the surface will still be onscreen.
-	 * If this is negative it means that the surface is bigger than
-	 * output.
-	 */
 	assert(target_output);
 	shoutput = weston_output_get_shell_private(target_output);
 	get_output_work_area(shell, shoutput, &area);
 
-	x = area.x;
-	y = area.y;
-	range_x = area.width - view->surface->width;
-	range_y = area.height - view->surface->height;
+	/* Wine's "explorer.exe /desktop=shell" creates two independent toplevels
+	 * that both report app_id "explorer.exe": the virtual desktop window and
+	 * the Shell_TrayWnd taskbar. Wine already places the taskbar along the
+	 * bottom edge of its virtual screen, but Wayland gives clients no way to
+	 * request a toplevel position, so we have to recognise it here.
+	 *
+	 * Don't require the taskbar to match the output width: it is created
+	 * from GetSystemMetrics(SM_CXSCREEN) at a point where Wine may still be
+	 * using its default 1024-wide virtual screen, so it can legitimately be
+	 * narrower than the output (e.g. 1024 wide on a 1280 wide output). Match
+	 * on the shape instead - a very wide, very short window - which reliably
+	 * distinguishes the dock from the desktop window. */
+	shsurf = get_shell_surface(view->surface);
+	app_id = shsurf ? weston_desktop_surface_get_app_id(shsurf->desktop_surface) : NULL;
+	if (app_id && !strcmp(app_id, "explorer.exe") &&
+	    view->surface->width > 0 && view->surface->height > 0 &&
+	    view->surface->height <= area.height / 4 &&
+	    view->surface->width >= view->surface->height * 4) {
+		pos.c = weston_coord(area.x,
+				     area.y + area.height - view->surface->height);
+		weston_view_set_position(view, pos);
+		return;
+	}
 
-	if (range_x > 0)
-		x += random() % range_x;
-
-	if (range_y > 0)
-		y += random() % range_y;
-
-	pos.c = weston_coord(x, y);
+	pos.c = weston_coord(area.x, area.y);
 	weston_view_set_position(view, pos);
 }
 
