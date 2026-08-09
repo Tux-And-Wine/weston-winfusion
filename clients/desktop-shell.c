@@ -39,6 +39,7 @@
 #include <ctype.h>
 #include <time.h>
 #include <assert.h>
+#include <dlfcn.h>
 
 #include <wayland-client.h>
 
@@ -171,6 +172,8 @@ struct unlock_dialog {
 
 static void
 panel_add_launchers(struct panel *panel, struct desktop *desktop);
+
+static char *winfusion_terminal_path(void);
 
 static void
 sigchild_handler(int s)
@@ -1253,7 +1256,11 @@ background_create(struct desktop *desktop, struct output *output)
 	weston_config_section_get_string(s, "background-type",
 					 &type, "tile");
 	if (type == NULL) {
+#ifdef __ANDROID__
+		fprintf(stderr, "%s: out of memory\n", getprogname());
+#else
 		fprintf(stderr, "%s: out of memory\n", program_invocation_short_name);
+#endif
 		exit(EXIT_FAILURE);
 	}
 
@@ -1562,14 +1569,46 @@ panel_add_launchers(struct panel *panel, struct desktop *desktop)
 
 	if (count == 0) {
 		char *name = file_name_with_datadir("terminal.png");
+		char *path = winfusion_terminal_path();
 
 		/* add default launcher */
 		panel_add_launcher(panel,
 				   name,
-				   BINDIR "/weston-terminal",
+				   path,
 				   "Terminal");
 		free(name);
+		free(path);
 	}
+}
+
+/*
+ * Android: the compile-time BINDIR is meaningless (set to a space).
+ * Resolve the terminal binary at runtime next to our own executable,
+ * which lives in the app's native library directory.
+ */
+static char *
+winfusion_terminal_path(void)
+{
+#ifdef __ANDROID__
+	Dl_info dl_info;
+	if (dladdr((void *) winfusion_terminal_path, &dl_info) &&
+	    dl_info.dli_fname) {
+		const char *slash = strrchr(dl_info.dli_fname, '/');
+		if (slash) {
+			size_t dir_len = slash - dl_info.dli_fname;
+			char *dir = xmalloc(dir_len + 1);
+			char *path = xmalloc(dir_len +
+					     strlen("/weston-terminal") + 1);
+
+			memcpy(dir, dl_info.dli_fname, dir_len);
+			dir[dir_len] = '\0';
+			sprintf(path, "%s/weston-terminal", dir);
+			free(dir);
+			return path;
+		}
+	}
+#endif
+	return xstrdup(BINDIR "/weston-terminal");
 }
 
 static void
