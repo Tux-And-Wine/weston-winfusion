@@ -43,6 +43,10 @@
 #include <gbm.h>
 #endif
 
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+#endif
+
 #include <libweston/linalg-4.h>
 
 #include "linux-sync-file.h"
@@ -112,6 +116,9 @@ enum gl_renderbuffer_type {
 	RENDERBUFFER_WINDOW = 0,
 	RENDERBUFFER_BUFFER,
 	RENDERBUFFER_DMABUF,
+#ifdef __ANDROID__
+	RENDERBUFFER_AHB,
+#endif
 };
 
 struct gl_border_image {
@@ -138,6 +145,16 @@ struct gl_renderbuffer_dmabuf {
 	EGLImageKHR image;
 };
 
+#ifdef __ANDROID__
+struct gl_renderbuffer_ahb {
+	GLuint rb;
+	struct gl_renderer *gr;
+	EGLImageKHR image;
+	/* Not owned; the caller retains the AHardwareBuffer. */
+	AHardwareBuffer *ahb;
+};
+#endif
+
 struct gl_renderbuffer {
 	struct weston_output *output;
 	enum gl_renderbuffer_type type;
@@ -150,6 +167,9 @@ struct gl_renderbuffer {
 		struct gl_renderbuffer_window window;
 		struct gl_renderbuffer_buffer buffer;
 		struct gl_renderbuffer_dmabuf dmabuf;
+#ifdef __ANDROID__
+		struct gl_renderbuffer_ahb ahb;
+#endif
 	};
 
 	weston_renderbuffer_discarded_func discarded_cb;
@@ -848,6 +868,13 @@ gl_renderbuffer_fini(struct gl_renderbuffer *renderbuffer)
 		renderbuffer->dmabuf.gr->destroy_image(renderbuffer->dmabuf.gr->egl_display,
 						       renderbuffer->dmabuf.image);
 	}
+#ifdef __ANDROID__
+	else if (renderbuffer->type == RENDERBUFFER_AHB) {
+		gl_fbo_fini(&renderbuffer->fb, &renderbuffer->ahb.rb);
+		renderbuffer->ahb.gr->destroy_image(renderbuffer->ahb.gr->egl_display,
+						    renderbuffer->ahb.image);
+	}
+#endif
 
 	renderbuffer->stale = true;
 }
@@ -1072,6 +1099,91 @@ gl_renderer_create_renderbuffer_dmabuf(struct weston_output *output,
 
 	return (weston_renderbuffer_t) renderbuffer;
 }
+
+#ifdef __ANDROID__
+static weston_renderbuffer_t
+gl_renderer_create_ahb_renderbuffer(struct weston_output *output,
+				    AHardwareBuffer *ahb)
+{
+	struct gl_renderer *gr = get_renderer(output->compositor);
+	struct gl_renderbuffer *renderbuffer;
+	EGLClientBuffer client_buffer;
+	PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC get_native_client_buffer;
+	const EGLint attrs[] = { EGL_NONE };
+	const char *egl_ext;
+	const char *gl_ext;
+	GLuint fb, rb;
+	EGLImageKHR image;
+
+	if (!ahb)
+		return NULL;
+
+	/* GL queries need a current context. */
+	if (eglMakeCurrent(gr->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+			   gr->egl_context) == EGL_FALSE) {
+		weston_log("AHB renderbuffer: failed to make EGL context current\n");
+		gl_renderer_print_egl_error_state();
+		return NULL;
+	}
+
+	egl_ext = eglQueryString(gr->egl_display, EGL_EXTENSIONS);
+	gl_ext = (const char *) glGetString(GL_EXTENSIONS);
+	if (!egl_ext || !gl_ext) {
+		weston_log("AHB renderbuffer: missing EGL/GL extension strings\n");
+		return NULL;
+	}
+	if (!weston_check_egl_extension(egl_ext, "EGL_ANDROID_get_native_client_buffer") ||
+	    !weston_check_egl_extension(egl_ext, "EGL_ANDROID_image_native_buffer") ||
+	    !(weston_check_egl_extension(egl_ext, "EGL_KHR_image_base") ||
+	      weston_check_egl_extension(egl_ext, "EGL_KHR_image")) ||
+	    !weston_check_egl_extension(gl_ext, "GL_OES_EGL_image") ||
+	    !gr->create_image || !gr->destroy_image ||
+	    !gr->image_target_renderbuffer_storage) {
+		weston_log("AHB renderbuffer: required EGL/GLES extensions unavailable\n");
+		return NULL;
+	}
+
+	get_native_client_buffer = (void *) eglGetProcAddress(
+			"eglGetNativeClientBufferANDROID");
+	if (!get_native_client_buffer) {
+		weston_log("AHB renderbuffer: eglGetNativeClientBufferANDROID missing\n");
+		return NULL;
+	}
+
+	client_buffer = get_native_client_buffer(ahb);
+	if (!client_buffer) {
+		weston_log("AHB renderbuffer: eglGetNativeClientBufferANDROID failed\n");
+		return NULL;
+	}
+
+	image = gr->create_image(gr->egl_display, EGL_NO_CONTEXT,
+				 EGL_NATIVE_BUFFER_ANDROID,
+				 client_buffer, attrs);
+	if (image == EGL_NO_IMAGE_KHR) {
+		weston_log("AHB renderbuffer: eglCreateImageKHR failed\n");
+		gl_renderer_print_egl_error_state();
+		return NULL;
+	}
+
+	if (!gl_fbo_image_init(gr, image, &fb, &rb)) {
+		weston_log("AHB renderbuffer: failed to init FBO from EGLImage\n");
+		gr->destroy_image(gr->egl_display, image);
+		return NULL;
+	}
+
+	renderbuffer = xzalloc(sizeof(*renderbuffer));
+
+	renderbuffer->ahb.gr = gr;
+	renderbuffer->ahb.rb = rb;
+	renderbuffer->ahb.image = image;
+	renderbuffer->ahb.ahb = ahb;
+	gl_renderbuffer_init(renderbuffer, RENDERBUFFER_AHB, fb,
+			     NULL, NULL, output);
+
+	weston_log("AHB renderbuffer: GPU-direct color attachment ready\n");
+	return (weston_renderbuffer_t) renderbuffer;
+}
+#endif /* __ANDROID__ */
 
 static struct gl_renderbuffer *
 gl_renderer_update_renderbuffers(struct weston_output *output,
@@ -5139,7 +5251,8 @@ gl_renderer_output_destroy(struct weston_output *output)
 	eglMakeCurrent(gr->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
 		       gr->egl_context);
 
-	weston_platform_destroy_egl_surface(gr->egl_display, go->egl_surface);
+	if (go->egl_surface != EGL_NO_SURFACE)
+		weston_platform_destroy_egl_surface(gr->egl_display, go->egl_surface);
 
 	if (!wl_list_empty(&go->timeline_render_point_list))
 		weston_log("warning: discarding pending timeline render"
@@ -5827,4 +5940,7 @@ WL_EXPORT struct gl_renderer_interface gl_renderer_interface = {
 	.output_fbo_create = gl_renderer_output_fbo_create,
 	.output_destroy = gl_renderer_output_destroy,
 	.create_fence_fd = gl_renderer_create_fence_fd,
+#ifdef __ANDROID__
+	.create_ahb_renderbuffer = gl_renderer_create_ahb_renderbuffer,
+#endif
 };

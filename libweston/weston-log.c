@@ -596,6 +596,16 @@ input_stream_close(void *cookie)
 	return 0;
 }
 
+#ifdef __ANDROID__
+/* bionic lacks fopencookie(); funopen provides the same cookie-stream
+ * mechanism but with int-typed callbacks. */
+static int
+input_stream_write_android(void *cookie, const char *buf, int size)
+{
+	return (int) input_stream_write(cookie, buf, (size_t) size);
+}
+#endif
+
 /** Register a new stream name, creating a log scope.
  *
  * @param log_ctx The weston_log_context where to add.
@@ -653,10 +663,6 @@ weston_log_ctx_add_log_scope(struct weston_log_context *log_ctx,
 {
 	struct weston_log_scope *scope;
 	struct weston_log_subscription *pending_sub = NULL;
-	const cookie_io_functions_t input_stream_io_funcs = {
-		.write = input_stream_write,
-		.close = input_stream_close,
-	};
 
 	if (!name || !description) {
 		fprintf(stderr, "Error: cannot add a debug scope without name or description.\n");
@@ -689,7 +695,20 @@ weston_log_ctx_add_log_scope(struct weston_log_context *log_ctx,
 	scope->user_data = user_data;
 	wl_list_init(&scope->subscription_list);
 
+#ifdef __ANDROID__
+	/* bionic lacks fopencookie(); funopen provides the same
+	 * cookie-stream mechanism. */
+	scope->input_stream = funopen(scope, NULL, input_stream_write_android,
+				      NULL, input_stream_close);
+#else
+	{
+	const cookie_io_functions_t input_stream_io_funcs = {
+		.write = input_stream_write,
+		.close = input_stream_close,
+	};
 	scope->input_stream = fopencookie(scope, "w", input_stream_io_funcs);
+	}
+#endif
 
 	if (!scope->name || !scope->desc || !scope->input_stream) {
 		fprintf(stderr, "Error adding debug scope '%s': out of memory or cookie.\n",

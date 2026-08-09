@@ -38,6 +38,10 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+#endif
+
 #else
 
 typedef int EGLint;
@@ -190,4 +194,17 @@ struct gl_renderer_interface {
 	 * EGL_ANDROID_native_fence_sync extension.
 	 */
 	int (*create_fence_fd)(struct weston_output *output);
+
+#ifdef __ANDROID__
+	/**
+	 * Create a renderbuffer that uses an AHardwareBuffer as the color
+	 * attachment via an EGLImage, so GL renders directly into the buffer
+	 * without glReadPixels. The AHardwareBuffer is not owned by the
+	 * renderer; the caller must keep it alive until the renderbuffer is
+	 * destroyed.
+	 */
+	weston_renderbuffer_t
+	(*create_ahb_renderbuffer)(struct weston_output *output,
+				   AHardwareBuffer *ahb);
+#endif
 };

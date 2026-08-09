@@ -42,6 +42,10 @@
 
 #include <linux/input.h>
 
+#ifdef __WINFUSION__
+#include <android/hardware_buffer.h>
+#endif
+
 struct pixman_output_state {
 	pixman_image_t *shadow_image;
 	const struct pixel_format_info *shadow_format;
@@ -73,6 +77,13 @@ struct pixman_renderbuffer {
 	weston_renderbuffer_discarded_func discarded_cb;
 	void *user_data;
 	struct wl_list link;
+#ifdef __WINFUSION__
+	AHardwareBuffer *ahb;
+	uint32_t ahb_stride;
+	pixman_format_code_t ahb_format;
+	void *ahb_locked_addr;
+	bool ahb_locked;
+#endif
 };
 
 struct pixman_renderer {
@@ -598,6 +609,75 @@ static void
 pixman_renderer_output_set_buffer(struct weston_output *output,
 				  pixman_image_t *buffer);
 
+#ifdef __WINFUSION__
+static bool
+pixman_renderer_lock_ahardwarebuffer(struct weston_output *output,
+				     weston_renderbuffer_t renderbuffer)
+{
+	struct pixman_renderbuffer *rb =
+		(struct pixman_renderbuffer *) renderbuffer;
+	void *lock_addr = NULL;
+	int ret;
+
+	if (!rb->ahb || rb->ahb_locked)
+		return true;
+
+	ret = AHardwareBuffer_lock(rb->ahb,
+				   AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+				   AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+				   -1, NULL, &lock_addr);
+	if (ret) {
+		weston_log("Failed to lock AHardwareBuffer: %d\n", ret);
+		return false;
+	}
+
+	if (lock_addr != rb->ahb_locked_addr || !rb->image) {
+		if (rb->image)
+			pixman_image_unref(rb->image);
+
+		rb->image = pixman_image_create_bits_no_clear(
+			rb->ahb_format,
+			output->current_mode->width,
+			output->current_mode->height,
+			lock_addr, rb->ahb_stride * 4);
+		if (!rb->image) {
+			AHardwareBuffer_unlock(rb->ahb, NULL);
+			weston_log("Failed to create pixman image for AHardwareBuffer\n");
+			return false;
+		}
+
+		rb->ahb_locked_addr = lock_addr;
+	}
+
+	rb->ahb_locked = true;
+	return true;
+}
+
+static bool
+pixman_renderer_unlock_ahardwarebuffer(weston_renderbuffer_t renderbuffer)
+{
+	struct pixman_renderbuffer *rb =
+		(struct pixman_renderbuffer *) renderbuffer;
+	int ret;
+
+	if (!rb->ahb || !rb->ahb_locked)
+		return true;
+
+	ret = AHardwareBuffer_unlock(rb->ahb, NULL);
+	rb->ahb_locked = false;
+	if (ret)
+		weston_log("Failed to unlock AHardwareBuffer: %d\n", ret);
+
+	return ret == 0;
+}
+
+static AHardwareBuffer *
+pixman_renderer_renderbuffer_get_ahb(weston_renderbuffer_t renderbuffer)
+{
+	return ((struct pixman_renderbuffer *) renderbuffer)->ahb;
+}
+#endif /* __WINFUSION__ */
+
 static void
 pixman_renderer_repaint_output(struct weston_output *output,
 			       pixman_region32_t *output_damage,
@@ -615,6 +695,13 @@ pixman_renderer_repaint_output(struct weston_output *output,
 	}
 
 	rb = (struct pixman_renderbuffer *) renderbuffer;
+
+#ifdef __WINFUSION__
+	if (!pixman_renderer_lock_ahardwarebuffer(output, renderbuffer)) {
+		pixman_renderer_output_set_buffer(output, NULL);
+		return;
+	}
+#endif
 
 	pixman_renderer_output_set_buffer(output, rb->image);
 
@@ -639,6 +726,12 @@ pixman_renderer_repaint_output(struct weston_output *output,
 	pixman_region32_clear(&rb->damage);
 
 	wl_signal_emit(&output->frame_signal, output_damage);
+
+#ifdef __WINFUSION__
+	/* Drop the reference to the image backing the locked AHB mapping;
+	 * the backend releases the lock after presenting the buffer. */
+	pixman_renderer_output_set_buffer(output, NULL);
+#endif
 
 	/* Actual flip should be done by caller */
 }
@@ -892,23 +985,49 @@ pixman_renderer_create_renderbuffer(struct weston_output *output,
 
 	renderbuffer = xzalloc(sizeof(*renderbuffer));
 
-	if (buffer)
+	if (buffer) {
 		renderbuffer->image =
 			pixman_image_create_bits(format->pixman_format,
 						 output->current_mode->width,
 						 output->current_mode->height,
 						 buffer, stride);
-	else
+	} else {
+#ifdef __WINFUSION__
+		AHardwareBuffer_Desc desc = { };
+
+		desc.width = output->current_mode->width;
+		desc.height = output->current_mode->height;
+		desc.layers = 1;
+		desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM;
+		desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+			     AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+			     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+
+		if (AHardwareBuffer_allocate(&desc, &renderbuffer->ahb)) {
+			weston_log("Failed to allocate AHardwareBuffer\n");
+			free(renderbuffer);
+			return NULL;
+		}
+
+		AHardwareBuffer_describe(renderbuffer->ahb, &desc);
+		renderbuffer->ahb_stride = desc.stride;
+		renderbuffer->ahb_format = format->pixman_format;
+		/* The image is created lazily on the first lock. */
+#else
 		renderbuffer->image =
 			pixman_image_create_bits_no_clear(format->pixman_format,
 							  output->current_mode->width,
 							  output->current_mode->height,
 							  NULL, 0);
+#endif
+	}
 
+#ifndef __WINFUSION__
 	if (!renderbuffer->image) {
 		free(renderbuffer);
 		return NULL;
 	}
+#endif
 
 #if !defined(NDEBUG)
 	renderbuffer->output = output;
@@ -928,6 +1047,11 @@ pixman_renderbuffer_fini(struct pixman_renderbuffer *renderbuffer)
 	assert(!renderbuffer->stale);
 
 	pixman_region32_fini(&renderbuffer->damage);
+#ifdef __WINFUSION__
+	if (renderbuffer->ahb_locked)
+		pixman_renderer_unlock_ahardwarebuffer(
+			(weston_renderbuffer_t) renderbuffer);
+#endif
 	pixman_image_unref(renderbuffer->image);
 
 	renderbuffer->stale = true;
@@ -943,6 +1067,13 @@ pixman_renderer_destroy_renderbuffer(weston_renderbuffer_t renderbuffer)
 
 	if (!rb->stale)
 		pixman_renderbuffer_fini(rb);
+
+#ifdef __WINFUSION__
+	if (rb->ahb) {
+		AHardwareBuffer_release(rb->ahb);
+		rb->ahb = NULL;
+	}
+#endif
 
 	free(rb);
 }
@@ -1228,4 +1359,8 @@ pixman_renderer_output_destroy(struct weston_output *output)
 static struct pixman_renderer_interface pixman_renderer_interface = {
 	.output_create = pixman_renderer_output_create,
 	.output_destroy = pixman_renderer_output_destroy,
+#ifdef __WINFUSION__
+	.renderbuffer_get_ahb = pixman_renderer_renderbuffer_get_ahb,
+	.renderbuffer_release_image = pixman_renderer_unlock_ahardwarebuffer,
+#endif
 };
