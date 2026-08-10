@@ -1462,6 +1462,26 @@ shell_surface_activate(struct shell_surface *shsurf)
 		sync_surface_activated_state(shsurf);
 }
 
+/* Wine exposes the shortcut grid as a dedicated xdg-toplevel. Keep the
+ * contract exact so Explorer dialogs are never mistaken for the desktop. */
+static bool
+is_wine_desktop_window(struct weston_view *view)
+{
+	struct shell_surface *shsurf;
+	const char *app_id;
+	const char *title;
+
+	shsurf = get_shell_surface(view->surface);
+	if (!shsurf)
+		return false;
+
+	app_id = weston_desktop_surface_get_app_id(shsurf->desktop_surface);
+	title = weston_desktop_surface_get_title(shsurf->desktop_surface);
+
+	return app_id && !strcmp(app_id, "explorer.exe") &&
+	       title && !strcmp(title, "Wine Desktop Icons");
+}
+
 /* The surface will be inserted into the list immediately after the link
  * returned by this function (i.e. will be stacked immediately above the
  * returned link). */
@@ -1469,6 +1489,13 @@ static struct weston_layer_entry *
 shell_surface_calculate_layer_link (struct shell_surface *shsurf)
 {
 	struct workspace *ws;
+
+	/* Keep the Wine desktop window on the background layer, behind all
+	 * application windows and the taskbar. This check must precede the
+	 * fullscreen branch because Wine may infer fullscreen from the window
+	 * geometry before the compositor rejects that request. */
+	if (is_wine_desktop_window(shsurf->view))
+		return &shsurf->shell->background_layer.view_list;
 
 	if (weston_desktop_surface_get_fullscreen(shsurf->desktop_surface) &&
 	    !shsurf->state.lowered) {
@@ -2111,7 +2138,10 @@ map(struct desktop_shell *shell, struct shell_surface *shsurf)
 		weston_view_set_output(shsurf->view, w_output);
 	}
 
-	if (!shell->locked) {
+	/* The Wine desktop window must not take activation: it is pinned to
+	 * the background layer and must never be raised above the taskbar or
+	 * application windows by being activated. */
+	if (!shell->locked && !is_wine_desktop_window(shsurf->view)) {
 		wl_list_for_each(seat, &compositor->seat_list, link)
 			activate(shell, shsurf->view, seat,
 				 WESTON_ACTIVATE_FLAG_CONFIGURE |
@@ -2237,6 +2267,10 @@ desktop_surface_committed(struct weston_desktop_surface *desktop_surface,
 		pos = weston_view_get_pos_offset_global(view);
 		weston_view_set_position_with_offset(shsurf->view, pos, offset);
 	}
+
+	/* Layer membership may depend on the surface size (Wine desktop
+	 * window recognition), re-evaluate it on every committed size. */
+	shell_surface_update_layer(shsurf);
 
 	shsurf->last_width = surface->width;
 	shsurf->last_height = surface->height;
@@ -2406,6 +2440,11 @@ desktop_surface_fullscreen_requested(struct weston_desktop_surface *desktop_surf
 {
 	struct shell_surface *shsurf =
 		weston_desktop_surface_get_user_data(desktop_surface);
+
+	if (is_wine_desktop_window(shsurf->view)) {
+		set_fullscreen(shsurf, false, NULL);
+		return;
+	}
 
 	set_fullscreen(shsurf, fullscreen, output);
 }
