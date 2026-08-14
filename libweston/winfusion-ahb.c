@@ -12,6 +12,7 @@
 #ifdef __ANDROID__
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -70,6 +71,51 @@ write_full(int fd, const void *data, size_t size)
 	}
 
 	return true;
+}
+
+/*
+ * Dual of write_full(): the producer may write the header in several chunks,
+ * so never assume a single read returns all of it. A premature EOF (the peer
+ * closed after writing less than requested) is an error.
+ */
+static bool
+read_full(int fd, void *data, size_t size)
+{
+	uint8_t *p = data;
+
+	while (size > 0) {
+		ssize_t ret = read(fd, p, size);
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
+			return false;
+		}
+		if (ret == 0)
+			return false;
+		p += ret;
+		size -= ret;
+	}
+
+	return true;
+}
+
+/* Single owner of the DRM fourcc <-> AHardwareBuffer format mapping, shared by
+ * the allocate and the import direction. */
+static bool
+winfusion_ahb_format_from_drm(uint32_t drm_format, uint32_t *ahb_format)
+{
+	switch (drm_format) {
+	case DRM_FORMAT_ABGR8888:
+	case DRM_FORMAT_XBGR8888:
+		*ahb_format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+		return true;
+	case DRM_FORMAT_ARGB8888:
+	case DRM_FORMAT_XRGB8888:
+		*ahb_format = WINFUSION_AHB_BGRA_8888;
+		return true;
+	default:
+		return false;
+	}
 }
 
 struct winfusion_ahb_state {
@@ -196,16 +242,7 @@ winfusion_ahb_create_buffer(struct wl_client *client,
 
 	buffer->compositor = state->compositor;
 
-	switch (format) {
-	case DRM_FORMAT_ABGR8888:
-	case DRM_FORMAT_XBGR8888:
-		ahb_format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
-		break;
-	case DRM_FORMAT_ARGB8888:
-	case DRM_FORMAT_XRGB8888:
-		ahb_format = WINFUSION_AHB_BGRA_8888;
-		break;
-	default:
+	if (!winfusion_ahb_format_from_drm(format, &ahb_format)) {
 		wl_resource_post_error(resource, 0,
 			"unsupported DRM format 0x%x", format);
 		free(buffer);
@@ -288,9 +325,142 @@ out_close:
 	close(socket_fd);
 }
 
+/*
+ * The request travels client to compositor, but the client is not the writer of
+ * socket_fd: an Android-side producer allocated the buffer, wrote the header
+ * plus the serialized handle into a socketpair, and the client only relays the
+ * peer end. Nothing here may assume the client understands the payload.
+ */
+static void
+winfusion_ahb_import_buffer(struct wl_client *client,
+			    struct wl_resource *resource,
+			    uint32_t buffer_id,
+			    int32_t width,
+			    int32_t height,
+			    uint32_t format,
+			    int32_t socket_fd)
+{
+	struct winfusion_ahb_state *state =
+		wl_resource_get_user_data(resource);
+	struct winfusion_ahb_buffer *buffer;
+	AHardwareBuffer_Desc desc = { 0 };
+	struct winfusion_ahb_socket_header header;
+	uint32_t ahb_format;
+	uint64_t modifier;
+	uint64_t allocation_size;
+	int ret;
+
+	if (width < 1 || height < 1) {
+		wl_resource_post_error(resource, 0,
+			"invalid width %d or height %d", width, height);
+		goto out_close;
+	}
+
+	if (!winfusion_ahb_format_from_drm(format, &ahb_format)) {
+		wl_resource_post_error(resource, 0,
+			"unsupported DRM format 0x%x", format);
+		goto out_close;
+	}
+
+	if (!read_full(socket_fd, &header, sizeof header)) {
+		wl_resource_post_error(resource, 0,
+			"failed to read AHardwareBuffer socket header");
+		goto out_close;
+	}
+
+	if (header.magic != WINFUSION_AHB_SOCKET_MAGIC || header.version != 2 ||
+	    header.stride == 0 || header.size == 0 ||
+	    (header.modifier != DRM_FORMAT_MOD_LINEAR &&
+	     header.modifier != WINFUSION_AHB_QCOM_COMPRESSED)) {
+		wl_resource_post_error(resource, 0,
+			"bad AHardwareBuffer socket header: magic 0x%x version %u",
+			header.magic, header.version);
+		goto out_close;
+	}
+
+	if (header.width != (uint32_t)width ||
+	    header.height != (uint32_t)height ||
+	    header.format != format) {
+		wl_resource_post_error(resource, 0,
+			"header mismatch: request %dx%d format 0x%x, "
+			"header %ux%u format 0x%x",
+			width, height, format,
+			header.width, header.height, header.format);
+		goto out_close;
+	}
+
+	buffer = zalloc(sizeof *buffer);
+	if (!buffer) {
+		wl_resource_post_no_memory(resource);
+		goto out_close;
+	}
+
+	buffer->compositor = state->compositor;
+
+	ret = AHardwareBuffer_recvHandleFromUnixSocket(socket_fd, &buffer->ahb);
+	if (ret != 0 || !buffer->ahb) {
+		wl_resource_post_error(resource, 0,
+			"failed to receive AHardwareBuffer handle: %d", ret);
+		free(buffer);
+		goto out_close;
+	}
+
+	AHardwareBuffer_describe(buffer->ahb, &desc);
+	if (!winfusion_ahb_get_layout(buffer->ahb, &allocation_size,
+				       &modifier)) {
+		wl_resource_post_error(resource, 0,
+			"failed to inspect imported AHardwareBuffer layout");
+		goto out_release;
+	}
+
+	buffer->width = desc.width;
+	buffer->height = desc.height;
+	buffer->stride = desc.stride * 4;
+	buffer->format = format;
+
+	if (buffer->width != width || buffer->height != height) {
+		wl_resource_post_error(resource, 0,
+			"buffer geometry mismatch: client asked %dx%d, "
+			"buffer is %dx%d",
+			width, height, buffer->width, buffer->height);
+		goto out_release;
+	}
+
+	if (desc.format != ahb_format || header.stride != buffer->stride ||
+	    header.size != allocation_size || header.modifier != modifier) {
+		wl_resource_post_error(resource, 0,
+			"buffer layout mismatch: format %u stride %u size %"PRIu64
+			" modifier 0x%"PRIx64,
+			desc.format, buffer->stride, allocation_size, modifier);
+		goto out_release;
+	}
+
+	buffer->buffer_resource = wl_resource_create(client,
+						     &wl_buffer_interface,
+						     1, buffer_id);
+	if (!buffer->buffer_resource) {
+		wl_resource_post_no_memory(resource);
+		goto out_release;
+	}
+
+	wl_resource_set_implementation(buffer->buffer_resource,
+				       &winfusion_ahb_buffer_implementation,
+				       buffer,
+				       destroy_winfusion_ahb_wl_buffer);
+
+	close(socket_fd);
+	return;
+
+out_release:
+	winfusion_ahb_buffer_destroy(buffer);
+out_close:
+	close(socket_fd);
+}
+
 static const struct zwp_winfusion_buffer_v1_interface
 winfusion_buffer_implementation = {
 	winfusion_ahb_create_buffer,
+	winfusion_ahb_import_buffer,
 };
 
 static void
@@ -349,7 +519,7 @@ winfusion_ahb_setup(struct weston_compositor *compositor)
 	state->compositor = compositor;
 
 	if (!wl_global_create(compositor->wl_display,
-			      &zwp_winfusion_buffer_v1_interface, 1,
+			      &zwp_winfusion_buffer_v1_interface, 2,
 			      state, bind_winfusion_buffer)) {
 		free(state);
 		return -1;
