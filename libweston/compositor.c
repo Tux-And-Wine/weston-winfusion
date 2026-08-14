@@ -65,6 +65,7 @@
 #include <libweston/libweston.h>
 #include <libweston/weston-log.h>
 #include "linux-dmabuf.h"
+#include "winfusion-ahb.h"
 #include "linux-dmabuf-unstable-v1-server-protocol.h"
 #include "viewporter-server-protocol.h"
 #include "presentation-time-server-protocol.h"
@@ -983,6 +984,23 @@ static void
 weston_presentation_feedback_discard(
 		struct weston_presentation_feedback *feedback)
 {
+	/* winfusion: a discarded feedback is the *third* exit for a present
+	 * request, alongside "presented" and "still parked inside libweston".
+	 * Only counting presented/discarded makes the pair of counters
+	 * readable: requested == presented + discarded + parked. Without
+	 * this line a discard is silent, and a client that is stuck because
+	 * it was never told anything looks identical to one that was told
+	 * "discarded" and hung on its own. */
+	if (feedback->surface) {
+		struct weston_compositor *ec = feedback->surface->compositor;
+
+		ec->diag_feedback_discarded++;
+		weston_log_paced(&ec->feedback_discard_pacer, 10, 1000,
+				 "feedback discarded: surface %p (total %llu)\n",
+				 feedback->surface,
+				 (unsigned long long)ec->diag_feedback_discarded);
+	}
+
 	wp_presentation_feedback_send_discarded(feedback->resource);
 	wl_resource_destroy(feedback->resource);
 }
@@ -1035,6 +1053,21 @@ weston_presentation_feedback_present(
 		refresh_nsec = 0;
 
 	timespec_to_proto(ts, &tv_sec_hi, &tv_sec_lo, &tv_nsec);
+
+	/* winfusion: prove that a presented event actually left the
+	 * compositor for this surface. If the client stays stuck in
+	 * vkWaitForPresentKHR (or in acquire) while this line is present,
+	 * the stall is downstream of libweston, not a missing feedback. */
+	output->compositor->diag_presented_sent++;
+	weston_log_paced(&output->compositor->presented_sent_pacer,
+			 10, 1000,
+			 "presented sent: surface %p output %u \"%s\" "
+			 "seq %llu flags 0x%x refresh %u ts %u.%09u (total %llu)\n",
+			 feedback->surface, output->id, output->name,
+			 (unsigned long long)seq,
+			 flags | feedback->psf_flags, refresh_nsec, tv_sec_lo, tv_nsec,
+			 (unsigned long long)output->compositor->diag_presented_sent);
+
 	wp_presentation_feedback_send_presented(feedback->resource,
 						tv_sec_hi, tv_sec_lo, tv_nsec,
 						refresh_nsec,
@@ -3013,6 +3046,9 @@ weston_buffer_destroy_handler(struct wl_listener *listener, void *data)
 		break;
 	case WESTON_BUFFER_SOLID:
 		break;
+	case WESTON_BUFFER_AHB:
+		buffer->ahb = NULL;
+		break;
 	case WESTON_BUFFER_RENDERER_OPAQUE:
 		buffer->legacy_buffer = NULL;
 		break;
@@ -3031,6 +3067,7 @@ weston_buffer_from_resource(struct weston_compositor *ec,
 	struct weston_buffer *buffer;
 	struct wl_shm_buffer *shm;
 	struct linux_dmabuf_buffer *dmabuf;
+	struct winfusion_ahb_buffer *ahb;
 	struct wl_listener *listener;
 	struct weston_solid_buffer_values *solid;
 
@@ -3081,6 +3118,21 @@ weston_buffer_from_resource(struct weston_compositor *ec,
 			buffer->buffer_origin = ORIGIN_BOTTOM_LEFT;
 		else
 			buffer->buffer_origin = ORIGIN_TOP_LEFT;
+	} else if ((ahb = winfusion_ahb_buffer_get(ec, buffer->resource))) {
+		buffer->type = WESTON_BUFFER_AHB;
+		buffer->ahb = ahb;
+		buffer->width = ahb->width;
+		buffer->height = ahb->height;
+		buffer->stride = ahb->stride;
+		buffer->buffer_origin = ORIGIN_TOP_LEFT;
+		buffer->pixel_format = pixel_format_get_info(ahb->format);
+		/* The actual layout is defined by the AHardwareBuffer; the
+		 * linear modifier is only a placeholder for reporting. */
+		buffer->format_modifier = DRM_FORMAT_MOD_LINEAR;
+
+		if (!buffer->pixel_format ||
+		    buffer->pixel_format->hide_from_clients)
+			goto fail;
 	} else if ((solid = single_pixel_buffer_get(buffer->resource))) {
 		buffer->type = WESTON_BUFFER_SOLID;
 		buffer->solid = *solid;
@@ -3120,6 +3172,17 @@ fail:
 	return NULL;
 }
 
+/* winfusion: every buffer release this compositor ever sends goes through the
+ * single wl_buffer_send_release() call below. Count them, so one log can answer
+ * "did the client get its images back" -- a Vulkan client blocked in
+ * vkAcquireNextImageKHR (Mesa's wayland WSI clears image->busy only in
+ * buffer_handle_release(), i.e. on wl_buffer.release) can be unblocked by
+ * nothing else.
+ * File-scope because struct weston_buffer has no back pointer to the
+ * compositor. See wine-virtual-desktop-audit.md §三十二. */
+static uint64_t diag_buffer_release_count;
+static struct weston_log_pacer diag_buffer_release_pacer;
+
 WL_EXPORT void
 weston_buffer_reference(struct weston_buffer_reference *ref,
 			struct weston_buffer *buffer,
@@ -3158,6 +3221,25 @@ weston_buffer_reference(struct weston_buffer_reference *ref,
 		if (old_ref.buffer->busy_count == 0 &&
 		    old_ref.buffer->resource) {
 			assert(wl_resource_get_client(old_ref.buffer->resource));
+
+			diag_buffer_release_count++;
+			/* winfusion: this is the one compositor->client
+			 * unblocking channel that has no "is it parked?"
+			 * counterpart -- a client waiting for its image back
+			 * is indistinguishable from a client that has simply
+			 * stopped. Pacing it at 10/1000 drowns a single
+			 * client's releases in the other clients' traffic
+			 * (three wine clients share this connection set), so
+			 * the budget is raised to make one client's release
+			 * stream readable end to end. Diagnostics build only;
+			 * expect a few hundred lines per second. */
+			weston_log_paced(&diag_buffer_release_pacer, 1000, 1000,
+					 "buffer release sent: buffer %p "
+					 "client %p (total %llu)\n",
+					 (void *)old_ref.buffer,
+					 (void *)wl_resource_get_client(old_ref.buffer->resource),
+					 (unsigned long long)diag_buffer_release_count);
+
 			wl_buffer_send_release(old_ref.buffer->resource);
 		}
 	} else if (old_ref.type == BUFFER_WILL_NOT_BE_ACCESSED) {
@@ -3626,6 +3708,8 @@ view_list_add_subsurface_view(struct weston_compositor *compositor,
 {
 	struct weston_subsurface *child;
 	struct weston_view *view = NULL, *iv;
+	uint32_t old_mask;
+	bool was_mapped;
 
 	if (!weston_surface_is_mapped(sub->surface))
 		return;
@@ -3639,7 +3723,65 @@ view_list_add_subsurface_view(struct weston_compositor *compositor,
 
 	assert(view);
 
-	weston_view_update_transform(view);
+	/*
+	 * A view whose transform is clean is not measured by the call below --
+	 * weston_view_update_transform() returns immediately for it -- and its
+	 * output_mask is only ever written by that measurement. Two ways of
+	 * arriving here leave the transform clean and the mask wrong:
+	 *
+	 *  - weston_view_unmap() zeroed the mask as it pulled the view out of
+	 *    the z order list, and left the transform clean, so a view that
+	 *    comes back into this list keeps mask 0;
+	 *
+	 *  - the view was measured while its surface still carried no buffer.
+	 *    The bounding box was empty, so the mask came out 0, and the buffer
+	 *    that arrived later does not dirty the transform either.
+	 *
+	 * Either way weston_output_build_z_order_list() then skips the view
+	 * without a word -- `if (!(view->output_mask & (1u << output->id)))
+	 * continue;` has no log -- and the view stays in this list and out of
+	 * every paint node list. A client that presents through such a view
+	 * (a Vulkan swapchain lives in a sub-surface, which is exactly this) is
+	 * then never given a frame callback, never given presentation feedback
+	 * and never told its buffer was released: its present loop blocks on
+	 * the compositor, and since the compositor only ever looks at a view
+	 * again when something dirties its transform, nothing ever will. That
+	 * is a frozen client and a frozen picture, with no error anywhere.
+	 *
+	 * Measuring it here, at the one moment it is put back into the list,
+	 * is what makes the mask real.
+	 */
+	was_mapped = view->is_mapped;
+	old_mask = view->output_mask;
+
+	if (!was_mapped || old_mask == 0) {
+		struct weston_output *output;
+
+		weston_view_geometry_dirty(view);
+		weston_view_update_transform(view);
+
+		/* A paint node that comes into being in this frame is flushed
+		 * only if its surface carries damage of its own, and a view
+		 * that is being put back has none -- the commit that would
+		 * carry it is the very one the client is blocked on. Asking
+		 * for the whole output is what makes the renderer walk the
+		 * node it is about to be given. */
+		wl_list_for_each(output, &compositor->output_list, link) {
+			if (!(view->output_mask & (1u << output->id)))
+				continue;
+
+			output->full_repaint_needed = true;
+			weston_output_schedule_repaint(output);
+		}
+
+		if (!was_mapped || view->output_mask != old_mask)
+			weston_log("sub-surface view %p (surface %p, label %s) "
+				   "re-measured: was_mapped=%d mask %#x -> %#x\n",
+				   view, view->surface,
+				   view->surface->label ? view->surface->label : "(none)",
+				   was_mapped, old_mask, view->output_mask);
+	}
+
 	view->is_mapped = true;
 
 	if (wl_list_empty(&sub->surface->subsurface_list)) {
@@ -3702,9 +3844,15 @@ weston_output_build_z_order_list(struct weston_compositor *compositor,
 		    !weston_view_is_mapped(view) ||
 		    !weston_surface_has_content(view->surface)) {
 			weston_log_paced(&compositor->unmapped_surface_or_view_pacer,
-					 1, 0,
+					 5, 1000,
 					 "Detected an unmapped surface or view in "
-					 "the layer list, which should not occur.\n");
+					 "the layer list, which should not occur: "
+					 "view %p surface %p mapped_surface=%d "
+					 "mapped_view=%d has_content=%d\n",
+					 view, view->surface,
+					 weston_surface_is_mapped(view->surface),
+					 weston_view_is_mapped(view),
+					 weston_surface_has_content(view->surface));
 
 			pnode = weston_view_find_paint_node(view, output);
 			if (pnode)
@@ -3713,8 +3861,31 @@ weston_output_build_z_order_list(struct weston_compositor *compositor,
 			continue;
 		}
 
-		if (!(view->output_mask & (1u << output->id)))
+		if (!(view->output_mask & (1u << output->id))) {
+			/* winfusion: a mapped, content-having view that is
+			 * not assigned to this output never gets a paint node
+			 * here, so it can never have its frame callbacks or
+			 * presentation feedback completed. Log it instead of
+			 * dropping it silently -- together with the surface's
+			 * pending callback counts, which are what actually
+			 * decides whether the client stalls. */
+			struct weston_surface *surf = view->surface;
+
+			weston_log_paced(&compositor->z_order_output_mask_pacer,
+					 10, 1000,
+					 "z-order: skipping view %p surface %p, "
+					 "output %u \"%s\" not in output_mask 0x%x "
+					 "surfout %p surfmask 0x%x fcb=%d fb=%d "
+					 "content=%d %dx%d\n",
+					 view, surf, output->id, output->name,
+					 view->output_mask, surf->output,
+					 surf->output_mask,
+					 !wl_list_empty(&surf->frame_callback_list),
+					 !wl_list_empty(&surf->feedback_list),
+					 weston_surface_has_content(surf),
+					 surf->width, surf->height);
 			continue;
+		}
 
 		pnode = view_ensure_paint_node(view, output);
 		add_to_z_order_list(output, pnode);
@@ -3927,6 +4098,8 @@ weston_output_repaint(struct weston_output *output)
 	WESTON_TRACE_FUNC();
 	struct weston_compositor *ec = output->compositor;
 	struct weston_paint_node *pnode;
+	struct weston_view *view;
+	struct weston_output *out;
 	struct weston_animation *animation, *next;
 	struct wl_resource *cb, *cnext;
 	struct wl_list frame_callback_list;
@@ -4034,13 +4207,21 @@ weston_output_repaint(struct weston_output *output)
 			continue;
 
 		/*
-		 * avoid adding pnode's frame callbacks/presented
-		 * feedback to the respective lists if pnode/surface is
-		 * occluded
+		 * An occluded paint node -- one whose visible region came
+		 * out empty this frame -- is still a live client: withhold
+		 * its callbacks and a Vulkan swapchain owner waits for a
+		 * frame callback that never comes, stalls in acquire, and
+		 * on a game that pumps and renders on one thread that stall
+		 * takes the whole window down (frozen picture, dead title
+		 * bar, dead taskbar button, sound goes on). Windows keeps
+		 * an occluded game running, so the callbacks are completed
+		 * here instead, once per repaint -- which throttles the
+		 * occluded client to the refresh rate without asking the
+		 * renderer for anything: the node is still skipped below
+		 * in the actual paint, no extra repaint is scheduled, and
+		 * damage-driven clients that are merely covered never
+		 * notice.
 		 */
-		if (!pixman_region32_not_empty(&pnode->visible))
-			continue;
-
 		wl_list_insert_list(&frame_callback_list,
 				    &pnode->surface->frame_callback_list);
 		wl_list_init(&pnode->surface->frame_callback_list);
@@ -4048,6 +4229,207 @@ weston_output_repaint(struct weston_output *output)
 		weston_output_take_feedback_list(output, pnode->surface);
 	}
 
+	/* winfusion: a surface that was left out of the z-order list above keeps
+	 * its frame callbacks and presentation feedback forever -- nothing else
+	 * ever completes them, so a Vulkan client waiting on either stalls
+	 * permanently. Report the omission instead of letting it be invisible.
+	 *
+	 * A view can be dropped in two ways: its surface is assigned to another
+	 * output, or the view's own output_mask is 0 -- and in the latter case
+	 * weston_surface_assign_output() leaves surface->output == NULL. That
+	 * NULL case is exactly what the "z-order: skipping view" log flags, so
+	 * it must not be filtered out here; accepting both is what makes this
+	 * check able to see the same surface at all. */
+	wl_list_for_each(view, &ec->view_list, link) {
+		struct weston_surface *surf = view->surface;
+		struct weston_subsurface *sub = weston_surface_to_subsurface(surf);
+		bool has_fcb, has_fb, pend_fcb, pend_fb, cached_fb;
+		bool completed_fcb = false, completed_fb = false;
+
+		has_fcb = !wl_list_empty(&surf->frame_callback_list);
+		has_fb = !wl_list_empty(&surf->feedback_list);
+		pend_fcb = !wl_list_empty(&surf->pending.frame_callback_list);
+		pend_fb = !wl_list_empty(&surf->pending.feedback_list);
+		cached_fb = sub && !wl_list_empty(&sub->cached.feedback_list);
+
+		/* winfusion: a present request can end up parked in one of
+		 * three places, and only the committed one used to be
+		 * reported here. The other two are exactly what a client
+		 * blocked in vkWaitForPresentKHR looks like from outside:
+		 * the commit carrying the request was never applied, so no
+		 * repaint ever sees it.
+		 *
+		 *  - pending_fb / pending_fcb : request received, commit not
+		 *    applied yet.
+		 *  - cached_fb : commit merged into a synchronized
+		 *    sub-surface, waiting for its parent surface to commit.
+		 *  - fcb / feedback : committed, but no paint node covers it.
+		 *
+		 * The fifo / commit-timing flags travel along because they
+		 * are the only two things that can hold a commit back. */
+		if (!has_fcb && !has_fb && !pend_fcb && !pend_fb && !cached_fb)
+			continue;
+
+		if (surf->output != output && surf->output != NULL)
+			continue;
+
+		/* winfusion: and complete them, the way the occluded paint node
+		 * above is completed, when no paint node anywhere covers the
+		 * view.
+		 *
+		 * A view that no output has a paint node for is in no paint node
+		 * list at all, so the loop above never reaches it: nothing else
+		 * in the compositor completes a frame callback or a presentation
+		 * feedback once they are committed to the surface. The client
+		 * then waits for an answer that is never given -- a Vulkan
+		 * swapchain that asked for its frame to be presented waits
+		 * forever in vkWaitForPresentKHR, and a game that pumps and
+		 * renders on one thread takes its whole window down with it:
+		 * a frozen picture, a dead title bar, a dead taskbar button and
+		 * the sound still going. That is the same stall the occluded
+		 * paint node above is answered for, and the reason it has to be
+		 * answered here too is that "no paint node at all" is a state
+		 * the z order build produces silently -- weston_output_build_z
+		 * _order_list() drops such a view with a log line and nothing
+		 * else -- and a view that has fallen out of the scene graph
+		 * returns to it only when something dirties its transform, which
+		 * a client waiting on the answer it never got will never do.
+		 *
+		 * The frame callbacks are completed exactly as the occluded case
+		 * completes them. This is the channel an OpenGL client waits on:
+		 * Mesa's wayland EGL takes a wl_surface.frame callback on every
+		 * swap with SwapInterval > 0 (dri2_wl_swap_buffers_with_damage)
+		 * and, at the top of the next swap, blocks in throttle() until
+		 * that callback's done arrives. A surface the compositor never
+		 * answers therefore freezes eglSwapBuffers outright -- the
+		 * render thread stops, the window stops updating, and a game
+		 * that also pumps on that thread goes quiet while its audio
+		 * thread keeps playing.
+		 *
+		 * The presentation feedback is *discarded* and not reported as
+		 * presented, because the frame it belongs to was not painted and
+		 * saying otherwise would hand the client a timestamp for a frame
+		 * nobody has seen; a discarded feedback completes the client's
+		 * wait just the same (it is what Mesa calls "not presented, this
+		 * one will not be shown"), and it is already what this compositor
+		 * sends for a feedback whose state is replaced before it could be
+		 * presented.
+		 *
+		 * Reaching this point is the whole predicate. The completion
+		 * loop above answers a surface only through a paint node of
+		 * THIS output's z order list, so whatever is still parked on
+		 * the surface here has already been passed over by it -- there
+		 * is no third party that will ever answer it.
+		 *
+		 * Naming the shapes that get passed over is what went wrong the
+		 * first time this was written: the condition listed "no paint
+		 * node" or "surface->output is NULL", and the reported game
+		 * surface carried pn=1, so the listed shapes did not match
+		 * reality, the condition was never true, and not one callback
+		 * was ever answered. The fix shipped, ran, and did nothing --
+		 * which is indistinguishable from not shipping it. Do not
+		 * restate the shapes; take the arrival as the proof.
+		 *
+		 * The one guard that is kept is ownership: a surface that
+		 * another output owns is left for that output's repaint, since
+		 * presenting its feedback against this output's frame would
+		 * misreport when it was shown. surf->output == NULL (a view
+		 * whose output_mask measured 0 and was dropped from every z
+		 * order list) belongs to nobody and is answered by whichever
+		 * output repaints first. */
+		if (has_fcb || has_fb) {
+			if (has_fcb) {
+				wl_list_insert_list(&frame_callback_list,
+						    &surf->frame_callback_list);
+				wl_list_init(&surf->frame_callback_list);
+				completed_fcb = true;
+			}
+			if (has_fb) {
+				weston_presentation_feedback_discard_list(&surf->feedback_list);
+				completed_fb = true;
+			}
+		}
+
+		/* winfusion: a request that is still parked -- the commit carrying
+		 * it was never applied, because the surface is in fifo wait or the
+		 * commit was merged into a synchronized sub-surface -- is only
+		 * reported above, and reporting it does not unblock anybody. The
+		 * client is waiting for the frame *before* the parked one, and
+		 * that one is the committed one this loop has just answered, so
+		 * the fifo does release and the parked commit does get applied on
+		 * the next round. That is the ordinary case and it is left alone.
+		 *
+		 * What is not ordinary is a surface that owns no paint node on any
+		 * output: nothing will ever apply its commit, so the frame it is
+		 * waiting for is never going to be painted, and the fifo it is
+		 * holding will never be released by anything else either. A client
+		 * in that state -- a swapchain whose view fell out of the scene
+		 * graph -- blocks in vkWaitForPresentKHR or eglSwapBuffers with
+		 * nothing left to break the cycle, because a commit that schedules
+		 * no repaint is also a commit nobody answers. Answering the parked
+		 * request here is what lets its commit be applied at all; the
+		 * frame callback is completed as done rather than discarded,
+		 * because the client asked for it after a commit that is about to
+		 * be applied, not after one that was painted.
+		 *
+		 * The guard is the paint node, and only "none anywhere": a surface
+		 * that owns one on some output is painted or throttled by
+		 * somebody, and a covered surface must keep waiting -- that is
+		 * what frame throttling is. */
+		if ((pend_fcb || pend_fb || cached_fb)) {
+			bool any = false;
+
+			wl_list_for_each(out, &surf->compositor->output_list,
+					 link) {
+				if (weston_view_find_paint_node(view, out)) {
+					any = true;
+					break;
+				}
+			}
+			if (!any) {
+				if (pend_fcb) {
+					wl_list_insert_list(&frame_callback_list,
+							    &surf->pending.frame_callback_list);
+					wl_list_init(&surf->pending.frame_callback_list);
+					completed_fcb = true;
+				}
+				if (cached_fb) {
+					struct weston_subsurface *csub =
+						weston_surface_to_subsurface(surf);
+					weston_presentation_feedback_discard_list(
+						&csub->cached.feedback_list);
+				}
+				if (pend_fb) {
+					weston_presentation_feedback_discard_list(
+						&surf->pending.feedback_list);
+				}
+				completed_fb = true;
+			}
+		}
+
+		weston_log_paced(&ec->orphan_frame_callback_pacer, 10, 1000,
+				 "orphan callback: surface %p output %u \"%s\" "
+				 "surfout %p viewmask 0x%x "
+				 "fcb=%d feedback=%d pending_fcb=%d pending_fb=%d "
+				 "cached_fb=%d sub=%d esync=%d sync=%d "
+				 "fifo_wait=%d fifo_barrier=%d "
+				 "tgt_valid=%d tgt_sat=%d "
+				 "completed_fcb=%d completed_fb=%d "
+				 "pnode=%p content=%d %dx%d\n",
+				 surf, output->id, output->name,
+				 surf->output, view->output_mask,
+				 has_fcb, has_fb, pend_fcb, pend_fb,
+				 cached_fb, sub != NULL,
+				 sub ? sub->effectively_synchronized : 0,
+				 sub ? sub->synchronized : 0,
+				 surf->pending.fifo_wait, surf->fifo_barrier,
+				 surf->pending.update_time.valid,
+				 surf->pending.update_time.satisfied,
+				 completed_fcb, completed_fb,
+				 weston_view_find_paint_node(view, output),
+				 weston_surface_has_content(surf),
+				 surf->width, surf->height);
+	}
 
 	wl_resource_for_each_safe(cb, cnext, &frame_callback_list) {
 		wl_callback_send_done(cb, frame_time_msec);
@@ -9617,6 +9999,18 @@ presentation_feedback(struct wl_client *client,
 
 	wl_list_insert(&surface->pending.feedback_list, &feedback->link);
 
+	/* winfusion: a client asks for presentation feedback once per present it
+	 * makes, and this request is handled immediately -- it is not gated on
+	 * the commit later being applied. So this counter is the authoritative
+	 * "how many presents did the compositor ever see" number, and comparing
+	 * it against the presented/buffer-release totals tells apart a client
+	 * that stopped presenting from one whose presents we swallowed. */
+	surface->compositor->diag_feedback_requests++;
+	weston_log_paced(&surface->compositor->feedback_request_pacer, 10, 1000,
+			 "present feedback requested: surface %p (total %llu)\n",
+			 surface,
+			 (unsigned long long)surface->compositor->diag_feedback_requests);
+
 	return;
 
 err_create:
@@ -9819,6 +10213,9 @@ debug_scene_view_print_buffer(FILE *fp, struct weston_view *view)
 		fprintf(fp, "\t\t\t[R %f, G %f, B %f, A %f]\n",
 			buffer->solid.r, buffer->solid.g, buffer->solid.b,
 			buffer->solid.a);
+		break;
+	case WESTON_BUFFER_AHB:
+		fputs("\t\tAHardwareBuffer buffer\n", fp);
 		break;
 	case WESTON_BUFFER_RENDERER_OPAQUE:
 		fputs("\t\tEGL buffer:\n"

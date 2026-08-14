@@ -1620,6 +1620,21 @@ struct weston_compositor {
 	struct weston_log_pacer unmapped_surface_or_view_pacer;
 	struct weston_log_pacer presentation_clock_failure_pacer;
 
+	/* winfusion present-stall diagnostics. See
+	 * wine-virtual-desktop-audit.md §三十一 and §三十二. */
+	struct weston_log_pacer orphan_frame_callback_pacer;
+	struct weston_log_pacer presented_sent_pacer;
+	struct weston_log_pacer z_order_output_mask_pacer;
+	struct weston_log_pacer feedback_request_pacer;
+	struct weston_log_pacer commit_deferred_pacer;
+	struct weston_log_pacer feedback_discard_pacer;
+
+	/* Cumulative event totals. The paced log lines carry these, so log
+	 * throttling can never hide how many events really happened. */
+	uint64_t diag_feedback_requests;
+	uint64_t diag_presented_sent;
+	uint64_t diag_feedback_discarded;
+
 	/** Screenshooting global state, see output-capture.c */
 	struct {
 		struct wl_global *weston_capture_v1;
@@ -1668,6 +1683,7 @@ enum weston_buffer_type {
 	WESTON_BUFFER_DMABUF,
 	WESTON_BUFFER_RENDERER_OPAQUE,
 	WESTON_BUFFER_SOLID,
+	WESTON_BUFFER_AHB,
 };
 
 struct weston_buffer {
@@ -1682,6 +1698,7 @@ struct weston_buffer {
 		void *dmabuf;
 		void *legacy_buffer;
 		struct weston_solid_buffer_values solid;
+		void *ahb;
 	};
 
 	int32_t width, height;

@@ -54,6 +54,7 @@
 #include "gl-renderer-internal.h"
 #include "vertex-clipping.h"
 #include "linux-dmabuf.h"
+#include "winfusion-ahb.h"
 #include "linux-dmabuf-unstable-v1-server-protocol.h"
 #include "linux-explicit-synchronization.h"
 #include "output-capture.h"
@@ -4181,6 +4182,63 @@ import_yuv:
 	return gb;
 }
 
+static struct gl_buffer_state *
+import_ahb(struct gl_renderer *gr, struct winfusion_ahb_buffer *ahb)
+{
+	struct gl_buffer_state *gb;
+	PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC get_native_client_buffer;
+	EGLClientBuffer client_buffer;
+	EGLImageKHR image;
+	const GLint swizzles[] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
+	const char *egl_ext;
+
+	if (!gr->create_image || !gr->destroy_image ||
+	    !gl_extensions_has(gr, EXTENSION_OES_EGL_IMAGE))
+		return NULL;
+
+	egl_ext = eglQueryString(gr->egl_display, EGL_EXTENSIONS);
+	if (!egl_ext ||
+	    !weston_check_egl_extension(egl_ext,
+					"EGL_ANDROID_get_native_client_buffer") ||
+	    !weston_check_egl_extension(egl_ext,
+					"EGL_ANDROID_image_native_buffer"))
+		return NULL;
+
+	get_native_client_buffer = (void *) eglGetProcAddress(
+			"eglGetNativeClientBufferANDROID");
+	if (!get_native_client_buffer)
+		return NULL;
+
+	client_buffer = get_native_client_buffer(ahb->ahb);
+	if (!client_buffer)
+		return NULL;
+
+	image = gr->create_image(gr->egl_display, EGL_NO_CONTEXT,
+				 EGL_NATIVE_BUFFER_ANDROID, client_buffer,
+				 (const EGLint[]) { EGL_NONE });
+	if (image == EGL_NO_IMAGE_KHR) {
+		weston_log("Failed to import AHardwareBuffer as EGLImage\n");
+		return NULL;
+	}
+
+	gb = zalloc(sizeof(*gb));
+	if (!gb) {
+		gr->destroy_image(gr->egl_display, image);
+		return NULL;
+	}
+
+	gb->gr = gr;
+	pixman_region32_init(&gb->texture_damage);
+	wl_list_init(&gb->destroy_listener.link);
+
+	gb->num_images = 1;
+	gb->images[0] = image;
+	gb->shader_variant = SHADER_VARIANT_RGBA;
+	ARRAY_COPY(gb->texture_format[0].swizzles.array, swizzles);
+
+	return gb;
+}
+
 static void
 gl_renderer_query_dmabuf_formats(struct weston_compositor *wc,
 				int **formats, int *num_formats)
@@ -4432,6 +4490,7 @@ gl_renderer_attach(struct weston_paint_node *pnode)
 		break;
 	case WESTON_BUFFER_DMABUF:
 	case WESTON_BUFFER_RENDERER_OPAQUE:
+	case WESTON_BUFFER_AHB:
 		gl_renderer_attach_buffer(es, buffer);
 		break;
 	case WESTON_BUFFER_SOLID:
@@ -4462,6 +4521,26 @@ gl_renderer_buffer_init(struct weston_compositor *etc,
 			struct weston_buffer *buffer)
 {
 	struct gl_buffer_state *gb;
+
+	if (buffer->type == WESTON_BUFFER_AHB) {
+		struct winfusion_ahb_buffer *ahb = buffer->ahb;
+
+		assert(ahb);
+		assert(!buffer->renderer_private);
+
+		gb = import_ahb(get_renderer(etc), ahb);
+		if (!gb) {
+			weston_log("GL-renderer: failed to import "
+				   "AHardwareBuffer %dx%d\n",
+				   buffer->width, buffer->height);
+			return;
+		}
+
+		buffer->renderer_private = gb;
+		gb->destroy_listener.notify = handle_buffer_destroy;
+		wl_signal_add(&buffer->destroy_signal, &gb->destroy_listener);
+		return;
+	}
 
 	if (buffer->type != WESTON_BUFFER_DMABUF ||
 	   (buffer->type == WESTON_BUFFER_DMABUF && buffer->direct_display))
