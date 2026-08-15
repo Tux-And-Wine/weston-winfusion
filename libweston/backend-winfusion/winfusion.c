@@ -29,8 +29,11 @@
 
 #include "config.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 #include <GLES2/gl2.h>
 #include <libweston/backend-winfusion.h>
 #include <libweston/windowed-output-api.h>
@@ -82,8 +85,13 @@ struct winfusion_output {
     uint32_t *gl_read_pixels; /* tightly packed; only for readback path */
     uint32_t gl_ahb_stride;
     int gl_ahb_draw;
+    struct wl_event_source *gl_fence_source;
+    int gl_fence_fd;
+    AHardwareBuffer *gl_pending_ahb;
+    struct timespec gl_pending_entry;
     bool gl_use_ahb;
     bool gl_use_gpu_direct;
+    bool gl_fence_warned;
     /* Readback path only: the AHB is R8G8B8A8, which as a native uint32 is
      * ABGR8888, so a swizzle is only needed if GL reads back ARGB8888. */
     bool gl_readback_swizzle;
@@ -362,6 +370,8 @@ winfusion_output_create(struct weston_backend * backend_base, const char *name)
     if (!(output = zalloc(sizeof(*output))))
         return NULL;
 
+    output->gl_fence_fd = -1;
+
     weston_output_init(&output->base, compositor, name);
 
     output->base.destroy = winfusion_output_destroy;
@@ -486,9 +496,32 @@ err_renderer:
 }
 
 static void
+winfusion_output_cancel_gl_fence(struct winfusion_output *output)
+{
+    /* A pending fence means the GPU may still reference the renderbuffer.
+     * This path is only used while disabling/destroying the output, so wait
+     * once before releasing the AHB and its EGLImage. The normal repaint path
+     * remains fence-driven and never reaches glFinish(). */
+    if (output->gl_fence_source)
+        glFinish();
+
+    if (output->gl_fence_source) {
+        wl_event_source_remove(output->gl_fence_source);
+        output->gl_fence_source = NULL;
+    }
+    if (output->gl_fence_fd >= 0) {
+        close(output->gl_fence_fd);
+        output->gl_fence_fd = -1;
+    }
+    output->gl_pending_ahb = NULL;
+}
+
+static void
 winfusion_output_release_gl_ahb(struct winfusion_output *output)
 {
     int i;
+
+    winfusion_output_cancel_gl_fence(output);
 
     for (i = 0; i < 2; i++) {
         if (output->gl_ahb_rb[i]) {
@@ -909,11 +942,94 @@ static void winfusion_output_account_frame(struct winfusion_output *output,
     output->stat_frames = 0;
 }
 
+static void
+winfusion_output_notify_ahb(struct winfusion_output *output,
+                            AHardwareBuffer *buffer)
+{
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(output->base.compositor);
+
+    if (!buffer || !api)
+        return;
+
+    if (api->notify_output_repaint_buffer)
+        api->notify_output_repaint_buffer(api->handle, buffer);
+    else if (api->notify_output_repaint_pixman)
+        api->notify_output_repaint_pixman(api->handle, buffer);
+}
+
+static int
+winfusion_output_gl_fence_handler(int fd, uint32_t mask, void *data)
+{
+    struct winfusion_output *output = data;
+    AHardwareBuffer *buffer = output->gl_pending_ahb;
+    struct timespec rendered, presented, now;
+
+    (void) mask;
+    assert(fd == output->gl_fence_fd);
+
+    wl_event_source_remove(output->gl_fence_source);
+    output->gl_fence_source = NULL;
+    output->gl_fence_fd = -1;
+    output->gl_pending_ahb = NULL;
+    close(fd);
+
+    clock_gettime(CLOCK_MONOTONIC, &rendered);
+    winfusion_output_notify_ahb(output, buffer);
+    clock_gettime(CLOCK_MONOTONIC, &presented);
+    winfusion_output_account_frame(output, &output->gl_pending_entry,
+                                   &rendered, &presented);
+
+    weston_compositor_read_presentation_clock(output->base.compositor, &now);
+    weston_output_finish_frame(&output->base, &now,
+                               WESTON_FINISH_FRAME_TEARING);
+
+    return 0;
+}
+
+static bool
+winfusion_output_schedule_gl_fence(struct winfusion_output *output,
+                                   AHardwareBuffer *buffer,
+                                   const struct timespec *entry)
+{
+    const struct weston_renderer *renderer =
+            output->base.compositor->renderer;
+    struct wl_event_loop *loop;
+    int fd;
+
+    assert(!output->gl_fence_source);
+    assert(output->gl_fence_fd < 0);
+
+    if (!buffer)
+        return false;
+
+    if (!renderer->gl->create_fence_fd)
+        return false;
+
+    fd = renderer->gl->create_fence_fd(&output->base);
+    if (fd < 0)
+        return false;
+
+    loop = wl_display_get_event_loop(output->base.compositor->wl_display);
+    output->gl_fence_fd = fd;
+    output->gl_pending_ahb = buffer;
+    output->gl_pending_entry = *entry;
+    output->gl_fence_source = wl_event_loop_add_fd(
+            loop, fd, WL_EVENT_READABLE,
+            winfusion_output_gl_fence_handler, output);
+    if (!output->gl_fence_source) {
+        close(fd);
+        output->gl_fence_fd = -1;
+        output->gl_pending_ahb = NULL;
+        return false;
+    }
+
+    return true;
+}
+
 static int winfusion_output_repaint_gl(struct weston_output *output_base)
 {
     struct winfusion_output *output = to_winfusion_output(output_base);
-    struct weston_winfusion_backend_api *api =
-            get_winfusion_backend_api(output_base->compositor);
     struct weston_compositor *compositor;
     weston_renderbuffer_t render_buffer = NULL;
     AHardwareBuffer *present_ahb = NULL;
@@ -936,14 +1052,11 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
         compositor->renderer->repaint_output(output_base, &damage, NULL);
         pixman_region32_fini(&damage);
         clock_gettime(CLOCK_MONOTONIC, &t_rendered);
-        if (compositor->renderer->gl->output_swap_interval_zero(output_base)) {
+        if (compositor->renderer->gl->output_swap_interval_zero(output_base))
             weston_output_arm_frame_timer(output_base,
                                           output->finish_frame_timer);
-        } else {
-            weston_compositor_read_presentation_clock(compositor, &t_presented);
-            weston_output_finish_frame(output_base, &t_presented,
-                                       WP_PRESENTATION_FEEDBACK_INVALID);
-        }
+        else
+            wl_event_source_timer_update(output->finish_frame_timer, 1);
         winfusion_output_account_frame(output, &t_entry, &t_rendered,
                                        &t_rendered);
         return 0;
@@ -954,7 +1067,6 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
         render_buffer = output->gl_ahb_rb[draw];
         compositor->renderer->repaint_output(output_base, &damage,
                                              render_buffer);
-        glFinish();
         present_ahb = output->gl_ahb[draw];
         output->gl_ahb_draw = 1 - draw;
         output->render_buffer = output->gl_ahb_rb[output->gl_ahb_draw];
@@ -985,15 +1097,28 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
     }
 
     pixman_region32_fini(&damage);
-    clock_gettime(CLOCK_MONOTONIC, &t_rendered);
-    weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
 
-    if (present_ahb && api) {
-        if (api->notify_output_repaint_buffer)
-            api->notify_output_repaint_buffer(api->handle, present_ahb);
-        else if (api->notify_output_repaint_pixman)
-            api->notify_output_repaint_pixman(api->handle, present_ahb);
+    if (output->gl_use_gpu_direct &&
+        winfusion_output_schedule_gl_fence(output, present_ahb, &t_entry))
+        return 0;
+
+    if (output->gl_use_gpu_direct) {
+        if (!output->gl_fence_warned) {
+            weston_log("GPU-direct AHB native fence unavailable; "
+                       "falling back to blocking glFinish()\n");
+            output->gl_fence_warned = true;
+        }
+        glFinish();
     }
+
+    clock_gettime(CLOCK_MONOTONIC, &t_rendered);
+
+    if (output->gl_use_gpu_direct)
+        wl_event_source_timer_update(output->finish_frame_timer, 1);
+    else
+        weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
+
+    winfusion_output_notify_ahb(output, present_ahb);
 
     clock_gettime(CLOCK_MONOTONIC, &t_presented);
     winfusion_output_account_frame(output, &t_entry, &t_rendered, &t_presented);
@@ -1200,6 +1325,18 @@ static void config_init_to_defaults(struct weston_winfusion_backend_config *conf
 static int finish_frame_handler(void *data)
 {
     struct winfusion_output *output = data;
+
+    if (output->gl_use_window &&
+        !output->base.compositor->renderer->gl->output_swap_interval_zero(
+                &output->base)) {
+        struct timespec now;
+
+        weston_compositor_read_presentation_clock(output->base.compositor,
+                                                  &now);
+        weston_output_finish_frame(&output->base, &now,
+                                   WESTON_FINISH_FRAME_TEARING);
+        return 1;
+    }
 
     weston_output_finish_frame_from_timer(&output->base);
 
