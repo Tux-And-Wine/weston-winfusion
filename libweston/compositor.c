@@ -65,6 +65,7 @@
 #include <libweston/libweston.h>
 #include <libweston/weston-log.h>
 #include "linux-dmabuf.h"
+#include "winfusion-ahb.h"
 #include "linux-dmabuf-unstable-v1-server-protocol.h"
 #include "viewporter-server-protocol.h"
 #include "presentation-time-server-protocol.h"
@@ -3016,6 +3017,9 @@ weston_buffer_destroy_handler(struct wl_listener *listener, void *data)
 	case WESTON_BUFFER_RENDERER_OPAQUE:
 		buffer->legacy_buffer = NULL;
 		break;
+	case WESTON_BUFFER_AHB:
+		buffer->ahb = NULL;
+		break;
 	}
 
 	if (buffer->busy_count + buffer->passive_count > 0)
@@ -3031,6 +3035,7 @@ weston_buffer_from_resource(struct weston_compositor *ec,
 	struct weston_buffer *buffer;
 	struct wl_shm_buffer *shm;
 	struct linux_dmabuf_buffer *dmabuf;
+	struct winfusion_ahb_buffer *ahb;
 	struct wl_listener *listener;
 	struct weston_solid_buffer_values *solid;
 
@@ -3081,6 +3086,21 @@ weston_buffer_from_resource(struct weston_compositor *ec,
 			buffer->buffer_origin = ORIGIN_BOTTOM_LEFT;
 		else
 			buffer->buffer_origin = ORIGIN_TOP_LEFT;
+	} else if ((ahb = winfusion_ahb_buffer_get(ec, buffer->resource))) {
+		buffer->type = WESTON_BUFFER_AHB;
+		buffer->ahb = ahb;
+		buffer->width = ahb->width;
+		buffer->height = ahb->height;
+		buffer->stride = ahb->stride;
+		buffer->buffer_origin = ORIGIN_TOP_LEFT;
+		buffer->pixel_format = pixel_format_get_info(ahb->format);
+		/* The actual layout is defined by the AHardwareBuffer; the
+		 * linear modifier is only a placeholder for reporting. */
+		buffer->format_modifier = DRM_FORMAT_MOD_LINEAR;
+
+		if (!buffer->pixel_format ||
+		    buffer->pixel_format->hide_from_clients)
+			goto fail;
 	} else if ((solid = single_pixel_buffer_get(buffer->resource))) {
 		buffer->type = WESTON_BUFFER_SOLID;
 		buffer->solid = *solid;
@@ -9823,6 +9843,9 @@ debug_scene_view_print_buffer(FILE *fp, struct weston_view *view)
 	case WESTON_BUFFER_RENDERER_OPAQUE:
 		fputs("\t\tEGL buffer:\n"
 		      "\t\t\t[format may be inaccurate]\n", fp);
+		break;
+	case WESTON_BUFFER_AHB:
+		fputs("\t\tAHardwareBuffer buffer\n", fp);
 		break;
 	}
 

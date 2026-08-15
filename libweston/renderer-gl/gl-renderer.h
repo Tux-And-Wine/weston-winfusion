@@ -89,6 +89,12 @@ struct gl_renderer_output_options {
 	const struct pixel_format_info **formats;
 	/** The \c formats array length */
 	unsigned formats_count;
+	/** Request eglSwapInterval(0) on the window surface.
+	 *
+	 * Backends that already pace their own repaint loop can set this to
+	 * stop the swap from blocking on vsync. Leaving it false keeps the EGL
+	 * default interval of 1. */
+	bool swap_interval_zero;
 };
 
 struct gl_renderer_fbo_options {
@@ -156,6 +162,8 @@ struct gl_renderer_interface {
 	 */
 	int (*output_window_create)(struct weston_output *output,
 				    const struct gl_renderer_output_options *options);
+
+	bool (*output_swap_interval_zero)(struct weston_output *output);
 
 	/**
 	 * Query rendering formats supported by EGL on GBM platform

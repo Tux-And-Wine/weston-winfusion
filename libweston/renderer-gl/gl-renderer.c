@@ -59,6 +59,7 @@
 #include "vertex-clipping.h"
 #include "linux-dmabuf.h"
 #include "linux-dmabuf-unstable-v1-server-protocol.h"
+#include "winfusion-ahb.h"
 #include "linux-explicit-synchronization.h"
 #include "output-capture.h"
 #include "pixel-formats.h"
@@ -184,6 +185,8 @@ struct gl_output_state {
 	float y_flip;
 
 	EGLSurface egl_surface;
+	bool swap_interval_zero;
+	bool swap_interval_set;
 
 	struct gl_border_image borders_pending[4];
 	struct gl_border_image borders_current[4];
@@ -1769,6 +1772,19 @@ use_output(struct weston_output *output)
 		weston_log("Failed to make EGL context current.\n");
 		gl_renderer_print_egl_error_state();
 		return -1;
+	}
+
+	if (go->swap_interval_zero && !go->swap_interval_set) {
+		if (eglSwapInterval(gr->egl_display, 0) == EGL_TRUE) {
+			go->swap_interval_set = true;
+		} else {
+			/* Not fatal: the swap just keeps blocking on vsync. */
+			weston_log("Output %s: eglSwapInterval(0) failed, "
+				   "swap will stay synced to vsync.\n",
+				   output->name);
+			gl_renderer_print_egl_error_state();
+			go->swap_interval_zero = false;
+		}
 	}
 
 	return 0;
@@ -4293,6 +4309,63 @@ import_yuv:
 	return gb;
 }
 
+static struct gl_buffer_state *
+import_ahb(struct gl_renderer *gr, struct winfusion_ahb_buffer *ahb)
+{
+	struct gl_buffer_state *gb;
+	PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC get_native_client_buffer;
+	EGLClientBuffer client_buffer;
+	EGLImageKHR image;
+	const GLint swizzles[] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
+	const char *egl_ext;
+
+	if (!gr->create_image || !gr->destroy_image ||
+	    !gl_extensions_has(gr, EXTENSION_OES_EGL_IMAGE))
+		return NULL;
+
+	egl_ext = eglQueryString(gr->egl_display, EGL_EXTENSIONS);
+	if (!egl_ext ||
+	    !weston_check_egl_extension(egl_ext,
+					"EGL_ANDROID_get_native_client_buffer") ||
+	    !weston_check_egl_extension(egl_ext,
+					"EGL_ANDROID_image_native_buffer"))
+		return NULL;
+
+	get_native_client_buffer = (void *) eglGetProcAddress(
+			"eglGetNativeClientBufferANDROID");
+	if (!get_native_client_buffer)
+		return NULL;
+
+	client_buffer = get_native_client_buffer(ahb->ahb);
+	if (!client_buffer)
+		return NULL;
+
+	image = gr->create_image(gr->egl_display, EGL_NO_CONTEXT,
+				 EGL_NATIVE_BUFFER_ANDROID, client_buffer,
+				 (const EGLint[]) { EGL_NONE });
+	if (image == EGL_NO_IMAGE_KHR) {
+		weston_log("Failed to import AHardwareBuffer as EGLImage\n");
+		return NULL;
+	}
+
+	gb = zalloc(sizeof(*gb));
+	if (!gb) {
+		gr->destroy_image(gr->egl_display, image);
+		return NULL;
+	}
+
+	gb->gr = gr;
+	pixman_region32_init(&gb->texture_damage);
+	wl_list_init(&gb->destroy_listener.link);
+
+	gb->num_images = 1;
+	gb->images[0] = image;
+	gb->shader_variant = SHADER_VARIANT_RGBA;
+	ARRAY_COPY(gb->texture_format[0].swizzles.array, swizzles);
+
+	return gb;
+}
+
 static void
 gl_renderer_query_dmabuf_formats(struct weston_compositor *wc,
 				int **formats, int *num_formats)
@@ -4544,6 +4617,7 @@ gl_renderer_attach(struct weston_paint_node *pnode)
 		break;
 	case WESTON_BUFFER_DMABUF:
 	case WESTON_BUFFER_RENDERER_OPAQUE:
+	case WESTON_BUFFER_AHB:
 		gl_renderer_attach_buffer(es, buffer);
 		break;
 	case WESTON_BUFFER_SOLID:
@@ -4574,6 +4648,26 @@ gl_renderer_buffer_init(struct weston_compositor *etc,
 			struct weston_buffer *buffer)
 {
 	struct gl_buffer_state *gb;
+
+	if (buffer->type == WESTON_BUFFER_AHB) {
+		struct winfusion_ahb_buffer *ahb = buffer->ahb;
+
+		assert(ahb);
+		assert(!buffer->renderer_private);
+
+		gb = import_ahb(get_renderer(etc), ahb);
+		if (!gb) {
+			weston_log("GL-renderer: failed to import "
+				   "AHardwareBuffer %dx%d\n",
+				   buffer->width, buffer->height);
+			return;
+		}
+
+		buffer->renderer_private = gb;
+		gb->destroy_listener.notify = handle_buffer_destroy;
+		wl_signal_add(&buffer->destroy_signal, &gb->destroy_listener);
+		return;
+	}
 
 	if (buffer->type != WESTON_BUFFER_DMABUF ||
 	   (buffer->type == WESTON_BUFFER_DMABUF && buffer->direct_display))
@@ -4661,6 +4755,7 @@ gl_renderer_surface_copy_content(struct weston_surface *surface,
 	case WESTON_BUFFER_SHM:
 	case WESTON_BUFFER_DMABUF:
 	case WESTON_BUFFER_RENDERER_OPAQUE:
+	case WESTON_BUFFER_AHB:
 		break;
 	}
 
@@ -5129,10 +5224,24 @@ gl_renderer_output_window_create(struct weston_output *output,
 
 	ret = gl_renderer_output_create(output, egl_surface,
 					&options->fb_size, &options->area);
-	if (ret < 0)
+	if (ret < 0) {
 		weston_platform_destroy_egl_surface(gr->egl_display, egl_surface);
+		return ret;
+	}
+
+	/* Applied in use_output(), which is where the surface becomes current;
+	 * eglSwapInterval() only affects the current context's draw surface. */
+	get_output_state(output)->swap_interval_zero = options->swap_interval_zero;
 
 	return ret;
+}
+
+static bool
+gl_renderer_output_swap_interval_zero(struct weston_output *output)
+{
+	struct gl_output_state *go = get_output_state(output);
+
+	return go->swap_interval_zero && go->swap_interval_set;
 }
 
 static const struct pixel_format_info **
@@ -5936,6 +6045,7 @@ gl_renderer_setup(struct weston_compositor *ec)
 WL_EXPORT struct gl_renderer_interface gl_renderer_interface = {
 	.display_create = gl_renderer_display_create,
 	.output_window_create = gl_renderer_output_window_create,
+	.output_swap_interval_zero = gl_renderer_output_swap_interval_zero,
 	.get_supported_rendering_formats = gl_renderer_get_supported_rendering_formats,
 	.output_fbo_create = gl_renderer_output_fbo_create,
 	.output_destroy = gl_renderer_output_destroy,

@@ -1668,6 +1668,7 @@ enum weston_buffer_type {
 	WESTON_BUFFER_DMABUF,
 	WESTON_BUFFER_RENDERER_OPAQUE,
 	WESTON_BUFFER_SOLID,
+	WESTON_BUFFER_AHB,
 };
 
 struct weston_buffer {
@@ -1682,6 +1683,7 @@ struct weston_buffer {
 		void *dmabuf;
 		void *legacy_buffer;
 		struct weston_solid_buffer_values solid;
+		void *ahb;
 	};
 
 	int32_t width, height;

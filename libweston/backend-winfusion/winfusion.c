@@ -43,6 +43,7 @@
 #include "backend.h"
 #include "libweston-internal.h"
 #include "shared/weston-egl-ext.h"
+#include "winfusion-ahb.h"
 
 #define DEFAULT_OUTPUT_REPAINT_REFRESH 60000 // (mHz) = 60Hz
 #define MAX_OUTPUT_REPAINT_REFRESH 1000000 // (mHz) = 1000Hz
@@ -83,6 +84,20 @@ struct winfusion_output {
     int gl_ahb_draw;
     bool gl_use_ahb;
     bool gl_use_gpu_direct;
+    /* Readback path only: the AHB is R8G8B8A8, which as a native uint32 is
+     * ABGR8888, so a swizzle is only needed if GL reads back ARGB8888. */
+    bool gl_readback_swizzle;
+    /* Direct present: GL renders straight into the Android ANativeWindow.
+     * No AHardwareBuffer round-trip and no Java-side recomposition. */
+    bool gl_use_window;
+
+    /* Rolling 1 Hz repaint statistics, see winfusion_output_account_frame(). */
+    struct timespec stat_since;
+    struct timespec stat_prev_present;
+    uint64_t stat_render_ns;
+    uint64_t stat_present_ns;
+    uint64_t stat_idle_ns;
+    uint32_t stat_frames;
 };
 
 static const uint32_t winfusion_pixel_formats[] = {
@@ -105,6 +120,7 @@ static void winfusion_output_destroy(struct weston_output *);
 static int winfusion_output_enable(struct weston_output *);
 static int winfusion_output_enable_pixman(struct winfusion_output *);
 static int winfusion_output_enable_gl(struct winfusion_output *);
+static int winfusion_output_enable_gl_window(struct winfusion_output *);
 static int winfusion_output_disable(struct weston_output *);
 static void winfusion_output_disable_pixman(struct winfusion_output *);
 static void winfusion_output_disable_gl(struct winfusion_output *);
@@ -232,11 +248,26 @@ winfusion_backend_create(struct weston_compositor *compositor,
         if (ret < 0)
             goto err_free;
 
+        /* weston_compositor_init_renderer() only advertises zwp_linux_dmabuf
+         * once the renderer can import dma-bufs, which on GL hinges on EGL
+         * exposing EGL_EXT_image_dma_buf_import. Without it, Vulkan clients
+         * silently fall back to a per-frame shm copy, so state it plainly. */
+        weston_log("winfusion: client dmabuf import %s\n",
+                   compositor->renderer->import_dmabuf ?
+                   "available (zwp_linux_dmabuf advertised)" :
+                   "UNAVAILABLE (clients will fall back to shm copies)");
+
         /* Support zwp_linux_explicit_synchronization_unstable_v1 to enable
          * testing. */
         if (linux_explicit_synchronization_setup(compositor) < 0)
             weston_log("Error: initializing explicit "
                        " synchronization support failed.\n");
+
+        /* Only GL can import and sample the private AHardwareBuffer wl_buffer. */
+        if (compositor->renderer->type == WESTON_RENDERER_GL) {
+            if (winfusion_ahb_setup(compositor) < 0)
+                weston_log("Error: initializing winfusion AHB buffers failed.\n");
+        }
     }
 
     if (winfusion_input_create(backend)) {
@@ -369,7 +400,14 @@ static int winfusion_output_enable(struct weston_output *output_base)
     struct winfusion_output *output = to_winfusion_output(output_base);
     struct winfusion_backend *backend = output->backend;
     struct wl_event_loop *loop = wl_display_get_event_loop(backend->compositor->wl_display);
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(backend->compositor);
     int ret;
+
+    /* Only the GL window path sets this; every other path presents through
+     * a buffer handed to the host. */
+    if (api)
+        api->direct_present = false;
 
     output->finish_frame_timer = wl_event_loop_add_timer(
             loop, finish_frame_handler, output);
@@ -470,6 +508,7 @@ winfusion_output_release_gl_ahb(struct winfusion_output *output)
     output->gl_ahb_stride = 0;
     output->gl_use_ahb = false;
     output->gl_use_gpu_direct = false;
+    output->gl_readback_swizzle = false;
 }
 
 static int winfusion_output_enable_gl_ahb(struct winfusion_output *output)
@@ -538,8 +577,10 @@ gpu_fail:
 
     /* 2) Fallback: FBO + glReadPixels into AHB. */
     {
+        /* gl-renderer picks read_format from EXT_read_format_bgra, so the
+         * renderbuffer has to follow it rather than assume ARGB8888. */
         const struct pixel_format_info *format =
-                pixel_format_get_info(DRM_FORMAT_ARGB8888);
+                output->base.compositor->read_format;
 
         desc = (AHardwareBuffer_Desc){
                 .width = mode->width,
@@ -570,7 +611,13 @@ gpu_fail:
         output->gl_ahb_draw = 0;
         output->gl_use_ahb = true;
         output->gl_use_gpu_direct = false;
-        weston_log("GL output using AHardwareBuffer present (readback)\n");
+        /* The AHB holds R8G8B8A8, i.e. ABGR8888 read as a native uint32.
+         * Only ARGB8888 readback needs its red and blue channels swapped. */
+        output->gl_readback_swizzle =
+                format->format == DRM_FORMAT_ARGB8888;
+        weston_log("GL output using AHardwareBuffer present (readback, %s, swizzle=%s)\n",
+                   format->drm_format_name,
+                   output->gl_readback_swizzle ? "yes" : "no");
         return 0;
     }
 
@@ -580,18 +627,70 @@ err:
     return -1;
 }
 
+static int winfusion_output_enable_gl_window(struct winfusion_output *output)
+{
+    struct winfusion_backend *backend = output->backend;
+    const struct weston_renderer *renderer = output->base.compositor->renderer;
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(output->base.compositor);
+    const struct weston_mode *mode = output->base.current_mode;
+    const struct gl_renderer_output_options options = {
+            .window_for_legacy = (EGLNativeWindowType) api->window,
+            .window_for_platform = api->window,
+            .fb_size = {
+                    .width = mode->width,
+                    .height = mode->height,
+            },
+            .area = {
+                    .x = 0,
+                    .y = 0,
+                    .width = mode->width,
+                    .height = mode->height,
+            },
+            .formats = backend->formats,
+            .formats_count = backend->formats_count,
+            /* Weston paces composition with its output timer. Keep the Android
+             * swap non-vsynced so it cannot block Wayland request dispatch. */
+            .swap_interval_zero = true,
+    };
+
+    if (!renderer->gl->output_window_create)
+        return -1;
+
+    if (renderer->gl->output_window_create(&output->base, &options) < 0) {
+        weston_log("Failed to create GL window output for Android surface\n");
+        return -1;
+    }
+
+    output->render_buffer = NULL;
+    output->gl_use_window = true;
+    api->direct_present = true;
+    weston_log("GL output presenting directly into the Android window\n");
+
+    return 0;
+}
+
 static int winfusion_output_enable_gl(struct winfusion_output *output)
 {
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(output->base.compositor);
+
     /*
-     * Use offscreen FBO + AHardwareBuffer present only. Sharing the same
-     * Android Surface with Java GLSurfaceView for window-GL is unsafe
-     * (EGL already-connected). Window path can return later as a
-     * separate mode that pauses the Java renderer.
+     * Present straight into the Android ANativeWindow when one is available.
+     * This keeps the frame on the GPU the whole way: no AHardwareBuffer
+     * round-trip, no per-frame EGLImage churn and no second full-screen
+     * composition pass on the Java side. It requires that nothing else has
+     * an EGL connection to the same Surface, which is why the Java view
+     * leaves its own renderer unstarted for this path.
      */
+    if (api && api->window && winfusion_output_enable_gl_window(output) == 0)
+        return 0;
+
+    /* Offscreen fallback for when there is no usable window. */
     if (winfusion_output_enable_gl_ahb(output) == 0)
         return 0;
 
-    weston_log("Failed to enable GL unified AHardwareBuffer present\n");
+    weston_log("Failed to enable any GL present path\n");
     return -1;
 }
 
@@ -609,7 +708,6 @@ static int winfusion_output_disable(struct weston_output *output_base)
         wl_event_source_remove(output->finish_frame_timer);
         output->finish_frame_timer = NULL;
     }
-
     switch (backend->compositor->renderer->type) {
         case WESTON_RENDERER_GL:
             winfusion_output_disable_gl(output);
@@ -641,8 +739,13 @@ static void winfusion_output_disable_gl(struct winfusion_output *output)
 {
     struct weston_compositor *compositor = output->base.compositor;
     const struct weston_renderer *renderer = compositor->renderer;
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(compositor);
 
     winfusion_output_release_gl_ahb(output);
+    output->gl_use_window = false;
+    if (api)
+        api->direct_present = false;
     renderer->gl->output_destroy(&output->base);
 }
 
@@ -731,8 +834,8 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
 }
 
 static void
-winfusion_copy_bgra_to_ahb(void *dst, uint32_t dst_stride_px,
-                           const uint32_t *src, uint32_t width, uint32_t height)
+winfusion_copy_to_ahb(void *dst, uint32_t dst_stride_px, const uint32_t *src,
+                      uint32_t width, uint32_t height, bool swizzle)
 {
     uint32_t y, x;
 
@@ -740,6 +843,11 @@ winfusion_copy_bgra_to_ahb(void *dst, uint32_t dst_stride_px,
         uint32_t *drow = (uint32_t *) ((uint8_t *) dst +
                                        (size_t) y * dst_stride_px * 4);
         const uint32_t *srow = src + (size_t) y * width;
+
+        if (!swizzle) {
+            memcpy(drow, srow, (size_t) width * 4);
+            continue;
+        }
 
         for (x = 0; x < width; x++) {
             uint32_t p = srow[x];
@@ -751,6 +859,56 @@ winfusion_copy_bgra_to_ahb(void *dst, uint32_t dst_stride_px,
     }
 }
 
+/*
+ * Accumulate per-frame timings and emit one line per second.
+ *
+ * "render" covers repaint_output(), which on the direct-present path also
+ * contains the blocking eglSwapBuffers(); "present" is the AHB hand-off to
+ * Java; "idle" is the time spent outside repaint, i.e. waiting on the frame
+ * timer and on clients. Comparing the three tells us whether the compositor
+ * is GPU bound, copy bound, or simply idling because clients are slow.
+ */
+static void winfusion_output_account_frame(struct winfusion_output *output,
+                                           const struct timespec *entry,
+                                           const struct timespec *rendered,
+                                           const struct timespec *presented)
+{
+    int64_t elapsed_ns;
+
+    if (output->stat_prev_present.tv_sec || output->stat_prev_present.tv_nsec)
+        output->stat_idle_ns += (uint64_t)
+                timespec_sub_to_nsec(entry, &output->stat_prev_present);
+    output->stat_prev_present = *presented;
+
+    output->stat_render_ns += (uint64_t) timespec_sub_to_nsec(rendered, entry);
+    output->stat_present_ns += (uint64_t)
+            timespec_sub_to_nsec(presented, rendered);
+    output->stat_frames++;
+
+    if (!output->stat_since.tv_sec && !output->stat_since.tv_nsec)
+        output->stat_since = *entry;
+
+    elapsed_ns = timespec_sub_to_nsec(presented, &output->stat_since);
+    if (elapsed_ns < 1000000000)
+        return;
+
+    weston_log("winfusion frames: %.1f fps over %.2fs (%s) "
+               "render %.2f ms, present %.2f ms, gap %.2f ms\n",
+               output->stat_frames * 1000000000.0 / (double) elapsed_ns,
+               elapsed_ns / 1000000000.0,
+               output->gl_use_window ? "window" :
+               output->gl_use_gpu_direct ? "ahb-direct" : "ahb-readback",
+               output->stat_render_ns / 1000000.0 / output->stat_frames,
+               output->stat_present_ns / 1000000.0 / output->stat_frames,
+               output->stat_idle_ns / 1000000.0 / output->stat_frames);
+
+    output->stat_since = *presented;
+    output->stat_render_ns = 0;
+    output->stat_present_ns = 0;
+    output->stat_idle_ns = 0;
+    output->stat_frames = 0;
+}
+
 static int winfusion_output_repaint_gl(struct weston_output *output_base)
 {
     struct winfusion_output *output = to_winfusion_output(output_base);
@@ -759,13 +917,37 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
     struct weston_compositor *compositor;
     weston_renderbuffer_t render_buffer = NULL;
     AHardwareBuffer *present_ahb = NULL;
+    struct timespec t_entry, t_rendered, t_presented;
     pixman_region32_t damage;
     int draw;
 
     compositor = output->base.compositor;
 
+    clock_gettime(CLOCK_MONOTONIC, &t_entry);
+
     pixman_region32_init(&damage);
     weston_output_flush_damage_for_primary_plane(output_base, &damage);
+
+    if (output->gl_use_window) {
+        /* repaint_output() ends in eglSwapBuffers() on the Android window,
+         * which presents the frame without waiting for vsync. The output
+         * timer below independently paces composition, while Wayland clients
+         * remain free to replace their current mailbox buffer. */
+        compositor->renderer->repaint_output(output_base, &damage, NULL);
+        pixman_region32_fini(&damage);
+        clock_gettime(CLOCK_MONOTONIC, &t_rendered);
+        if (compositor->renderer->gl->output_swap_interval_zero(output_base)) {
+            weston_output_arm_frame_timer(output_base,
+                                          output->finish_frame_timer);
+        } else {
+            weston_compositor_read_presentation_clock(compositor, &t_presented);
+            weston_output_finish_frame(output_base, &t_presented,
+                                       WP_PRESENTATION_FEEDBACK_INVALID);
+        }
+        winfusion_output_account_frame(output, &t_entry, &t_rendered,
+                                       &t_rendered);
+        return 0;
+    }
 
     if (output->gl_use_ahb && output->gl_use_gpu_direct) {
         draw = output->gl_ahb_draw;
@@ -788,11 +970,12 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
                     AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
                     -1, NULL, &dst);
             if (!ret && dst) {
-                winfusion_copy_bgra_to_ahb(
+                winfusion_copy_to_ahb(
                         dst, output->gl_ahb_stride,
                         output->gl_read_pixels,
                         (uint32_t) output->base.current_mode->width,
-                        (uint32_t) output->base.current_mode->height);
+                        (uint32_t) output->base.current_mode->height,
+                        output->gl_readback_swizzle);
                 AHardwareBuffer_unlock(output->gl_ahb[0], NULL);
                 present_ahb = output->gl_ahb[0];
             }
@@ -802,6 +985,7 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
     }
 
     pixman_region32_fini(&damage);
+    clock_gettime(CLOCK_MONOTONIC, &t_rendered);
     weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
 
     if (present_ahb && api) {
@@ -810,6 +994,9 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
         else if (api->notify_output_repaint_pixman)
             api->notify_output_repaint_pixman(api->handle, present_ahb);
     }
+
+    clock_gettime(CLOCK_MONOTONIC, &t_presented);
+    winfusion_output_account_frame(output, &t_entry, &t_rendered, &t_presented);
 
     return 0;
 }

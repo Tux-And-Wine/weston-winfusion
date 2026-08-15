@@ -59,6 +59,13 @@ struct weston_winfusion_backend_api {
     EGLDisplay display;
     EGLNativeWindowType window;
 
+    /**
+     * Set by the backend while the renderer presents straight into
+     * `window`. The host must then not drive its own compositing pass on
+     * that Surface, and no repaint buffer callbacks will arrive.
+     */
+    bool direct_present;
+
     // impl on winfusion side
     bool (*update_xkb_rules) (const void* handle, const char **rule, const char **model,
                               const char** layout);
