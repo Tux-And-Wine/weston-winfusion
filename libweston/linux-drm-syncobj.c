@@ -10,15 +10,17 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
-#include <xf86drm.h>
+#include <drm/drm.h>
 #include <libweston/libweston.h>
 
 #include "libweston-internal.h"
 #include "linux-drm-syncobj-v1-server-protocol.h"
 #include "linux-drm-syncobj.h"
 #include "shared/fd-util.h"
+#include "shared/helpers.h"
 
 struct weston_drm_syncobj_manager {
 	struct weston_compositor *compositor;
@@ -42,7 +44,122 @@ struct weston_drm_syncobj_release {
 	struct wl_list link;
 	struct weston_drm_syncobj_timeline *timeline;
 	uint64_t point;
+	int fence_fd;
 };
+
+static int
+drm_ioctl(int fd, unsigned long request, void *arg)
+{
+	int ret;
+
+	do {
+		ret = ioctl(fd, request, arg);
+	} while (ret < 0 && errno == EINTR);
+
+	return ret;
+}
+
+static int
+syncobj_get_cap(int fd, uint64_t capability, uint64_t *value)
+{
+	struct drm_get_cap get_cap = {
+		.capability = capability,
+	};
+	int ret = drm_ioctl(fd, DRM_IOCTL_GET_CAP, &get_cap);
+
+	if (ret == 0)
+		*value = get_cap.value;
+	return ret;
+}
+
+static int
+syncobj_create(int fd, uint32_t flags, uint32_t *handle)
+{
+	struct drm_syncobj_create create = {
+		.flags = flags,
+	};
+	int ret = drm_ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &create);
+
+	if (ret == 0)
+		*handle = create.handle;
+	return ret;
+}
+
+static int
+syncobj_destroy(int fd, uint32_t handle)
+{
+	struct drm_syncobj_destroy destroy = {
+		.handle = handle,
+	};
+
+	return drm_ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
+}
+
+static int
+syncobj_fd_to_handle(int fd, int syncobj_fd, uint32_t *handle)
+{
+	struct drm_syncobj_handle import = {
+		.fd = syncobj_fd,
+	};
+	int ret = drm_ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &import);
+
+	if (ret == 0)
+		*handle = import.handle;
+	return ret;
+}
+
+static int
+syncobj_import_sync_file(int fd, uint32_t handle, int sync_file_fd)
+{
+	struct drm_syncobj_handle import = {
+		.handle = handle,
+		.flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+		.fd = sync_file_fd,
+	};
+
+	return drm_ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &import);
+}
+
+static int
+syncobj_export_sync_file(int fd, uint32_t handle, int *sync_file_fd)
+{
+	struct drm_syncobj_handle export = {
+		.handle = handle,
+		.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+		.fd = -1,
+	};
+	int ret = drm_ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &export);
+
+	if (ret == 0)
+		*sync_file_fd = export.fd;
+	return ret;
+}
+
+static int
+syncobj_transfer(int fd, uint32_t dst_handle, uint64_t dst_point,
+		 uint32_t src_handle, uint64_t src_point)
+{
+	struct drm_syncobj_transfer transfer = {
+		.src_handle = src_handle,
+		.dst_handle = dst_handle,
+		.src_point = src_point,
+		.dst_point = dst_point,
+	};
+
+	return drm_ioctl(fd, DRM_IOCTL_SYNCOBJ_TRANSFER, &transfer);
+}
+
+static int
+syncobj_timeline_signal(int fd, uint32_t handle, uint64_t point)
+{
+	struct drm_syncobj_timeline_array signal = {
+		.handles = (uintptr_t)&handle,
+		.points = (uintptr_t)&point,
+		.count_handles = 1,
+	};
+
+	return drm_ioctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &signal);
+}
 
 static struct weston_drm_syncobj_timeline *
 timeline_ref(struct weston_drm_syncobj_timeline *timeline)
@@ -65,13 +182,10 @@ static void
 release_point_signal(struct weston_drm_syncobj_timeline *timeline,
 		     uint64_t point)
 {
-	uint32_t handle;
-
 	if (!timeline)
 		return;
-	handle = timeline->handle;
-	if (drmSyncobjTimelineSignal(timeline->manager->drm_fd,
-				     &handle, &point, 1) != 0)
+	if (syncobj_timeline_signal(timeline->manager->drm_fd,
+				    timeline->handle, point) != 0)
 		weston_log("linux-drm-syncobj: release signal failed: %s\n",
 			   strerror(errno));
 }
@@ -82,7 +196,7 @@ timeline_unref(struct weston_drm_syncobj_timeline *timeline)
 	if (!timeline || --timeline->ref_count > 0)
 		return;
 
-	drmSyncobjDestroy(timeline->manager->drm_fd, timeline->handle);
+	syncobj_destroy(timeline->manager->drm_fd, timeline->handle);
 	manager_unref(timeline->manager);
 	free(timeline);
 }
@@ -292,7 +406,8 @@ manager_handle_import_timeline(struct wl_client *client,
 	timeline->manager = manager;
 	manager->ref_count++;
 	timeline->ref_count = 1;
-	ret = drmSyncobjFDToHandle(manager->drm_fd, syncobj_fd, &timeline->handle);
+	ret = syncobj_fd_to_handle(manager->drm_fd, syncobj_fd,
+				   &timeline->handle);
 	close(syncobj_fd);
 	if (ret != 0) {
 		manager_unref(manager);
@@ -346,7 +461,7 @@ manager_display_destroy(struct wl_listener *listener, void *data)
 	manager_unref(manager);
 }
 
-int
+WL_EXPORT int
 linux_drm_syncobj_setup(struct weston_compositor *compositor,
 			const char *drm_device)
 {
@@ -360,7 +475,7 @@ linux_drm_syncobj_setup(struct weston_compositor *compositor,
 	if (drm_fd < 0)
 		return -1;
 
-	if (drmGetCap(drm_fd, DRM_CAP_SYNCOBJ_TIMELINE, &capability) != 0 ||
+	if (syncobj_get_cap(drm_fd, DRM_CAP_SYNCOBJ_TIMELINE, &capability) != 0 ||
 	    capability == 0) {
 		close(drm_fd);
 		return -1;
@@ -454,16 +569,16 @@ linux_drm_syncobj_surface_apply(struct weston_surface *surface,
 		return;
 	}
 
-	ret = drmSyncobjCreate(acquire->manager->drm_fd, 0, &temporary);
+	ret = syncobj_create(acquire->manager->drm_fd, 0, &temporary);
 	if (ret == 0)
-		ret = drmSyncobjTransfer(acquire->manager->drm_fd,
-					 temporary, 0, acquire->handle,
-					 state->drm_syncobj_acquire_point, 0);
+		ret = syncobj_transfer(acquire->manager->drm_fd,
+				       temporary, 0, acquire->handle,
+				       state->drm_syncobj_acquire_point);
 	if (ret == 0)
-		ret = drmSyncobjExportSyncFile(acquire->manager->drm_fd,
-					       temporary, &sync_file_fd);
+		ret = syncobj_export_sync_file(acquire->manager->drm_fd,
+					  temporary, &sync_file_fd);
 	if (temporary)
-		drmSyncobjDestroy(acquire->manager->drm_fd, temporary);
+		syncobj_destroy(acquire->manager->drm_fd, temporary);
 	if (ret == 0) {
 		fd_update(&surface->acquire_fence_fd, sync_file_fd);
 	} else {
@@ -481,6 +596,7 @@ linux_drm_syncobj_surface_apply(struct weston_surface *surface,
 	if (pending_release) {
 		pending_release->timeline = timeline_ref(release);
 		pending_release->point = state->drm_syncobj_release_point;
+		pending_release->fence_fd = -1;
 		wl_list_insert(surface->buffer_ref.buffer->drm_syncobj_release_list.prev,
 			       &pending_release->link);
 	} else {
@@ -492,37 +608,48 @@ linux_drm_syncobj_surface_apply(struct weston_surface *surface,
 	linux_drm_syncobj_state_fini(state);
 }
 
-bool
+WL_EXPORT bool
 linux_drm_syncobj_buffer_release(struct weston_buffer *buffer, int fence_fd)
 {
 	struct weston_drm_syncobj_release *release, *tmp;
 	bool success = true;
 
+	if (fence_fd >= 0) {
+		wl_list_for_each(release, &buffer->drm_syncobj_release_list, link) {
+			int duplicate = fcntl(fence_fd, F_DUPFD_CLOEXEC, 0);
+
+			if (duplicate < 0) {
+				success = false;
+				continue;
+			}
+			fd_update(&release->fence_fd, duplicate);
+		}
+		return success;
+	}
+
 	wl_list_for_each_safe(release, tmp, &buffer->drm_syncobj_release_list, link) {
 		uint32_t temporary = 0;
 		int ret;
 
-		if (fence_fd >= 0) {
-			ret = drmSyncobjCreate(release->timeline->manager->drm_fd,
-					       0, &temporary);
+		if (release->fence_fd >= 0) {
+			ret = syncobj_create(release->timeline->manager->drm_fd,
+					     0, &temporary);
 			if (ret == 0)
-				ret = drmSyncobjImportSyncFile(
+				ret = syncobj_import_sync_file(
 					release->timeline->manager->drm_fd,
-					temporary, fence_fd);
+					temporary, release->fence_fd);
 			if (ret == 0)
-				ret = drmSyncobjTransfer(
+				ret = syncobj_transfer(
 					release->timeline->manager->drm_fd,
 					release->timeline->handle, release->point,
-					temporary, 0, 0);
+					temporary, 0);
 			if (temporary)
-				drmSyncobjDestroy(release->timeline->manager->drm_fd,
-						  temporary);
+				syncobj_destroy(release->timeline->manager->drm_fd,
+						temporary);
 		} else {
-			uint32_t handle = release->timeline->handle;
-			uint64_t point = release->point;
-			ret = drmSyncobjTimelineSignal(
-				release->timeline->manager->drm_fd,
-				&handle, &point, 1);
+			ret = syncobj_timeline_signal(release->timeline->manager->drm_fd,
+					      release->timeline->handle,
+					      release->point);
 		}
 
 		if (ret != 0) {
@@ -530,6 +657,7 @@ linux_drm_syncobj_buffer_release(struct weston_buffer *buffer, int fence_fd)
 				   strerror(errno));
 			success = false;
 		}
+		fd_clear(&release->fence_fd);
 		wl_list_remove(&release->link);
 		timeline_unref(release->timeline);
 		free(release);

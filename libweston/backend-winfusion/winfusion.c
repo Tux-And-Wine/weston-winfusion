@@ -275,7 +275,8 @@ winfusion_backend_create(struct weston_compositor *compositor,
         if (compositor->renderer->type == WESTON_RENDERER_GL) {
             if ((compositor->capabilities & WESTON_CAP_EXPLICIT_SYNC) &&
                 linux_drm_syncobj_setup(
-                    compositor, gl_renderer_get_drm_device(compositor)) < 0)
+                    compositor, compositor->renderer->gl->get_drm_device(
+                        compositor)) < 0)
                 weston_log("winfusion: linux-drm-syncobj-v1 unavailable\n");
 
             if (winfusion_ahb_setup(compositor) < 0)

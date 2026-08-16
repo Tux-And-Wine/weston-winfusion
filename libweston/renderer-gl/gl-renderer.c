@@ -2961,7 +2961,7 @@ update_buffer_release_fences(struct weston_compositor *compositor,
 						      fence_fd))
 			if (gs->buffer_ref.buffer->resource)
 				weston_buffer_send_server_error(gs->buffer_ref.buffer,
-					"Failed to import syncobj release fence");
+					"Failed to retain syncobj release fence");
 
 		/* At the moment it is safe to just replace the fence_fd,
 		 * discarding the previous one:
@@ -5516,7 +5516,7 @@ gl_renderer_destroy(struct weston_compositor *ec)
 	ec->renderer = NULL;
 }
 
-const char *
+static const char *
 gl_renderer_get_drm_device(struct weston_compositor *compositor)
 {
 	struct gl_renderer *gr;
@@ -6076,6 +6076,7 @@ WL_EXPORT struct gl_renderer_interface gl_renderer_interface = {
 	.display_create = gl_renderer_display_create,
 	.output_window_create = gl_renderer_output_window_create,
 	.output_swap_interval_zero = gl_renderer_output_swap_interval_zero,
+	.get_drm_device = gl_renderer_get_drm_device,
 	.get_supported_rendering_formats = gl_renderer_get_supported_rendering_formats,
 	.output_fbo_create = gl_renderer_output_fbo_create,
 	.output_destroy = gl_renderer_output_destroy,

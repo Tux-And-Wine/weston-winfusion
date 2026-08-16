@@ -165,6 +165,8 @@ struct gl_renderer_interface {
 
 	bool (*output_swap_interval_zero)(struct weston_output *output);
 
+	const char *(*get_drm_device)(struct weston_compositor *compositor);
+
 	/**
 	 * Query rendering formats supported by EGL on GBM platform
 	 *
@@ -216,6 +218,3 @@ struct gl_renderer_interface {
 				   AHardwareBuffer *ahb);
 #endif
 };
-
-const char *
-gl_renderer_get_drm_device(struct weston_compositor *compositor);
