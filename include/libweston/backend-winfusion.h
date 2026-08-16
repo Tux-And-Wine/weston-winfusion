@@ -105,6 +105,32 @@ struct weston_winfusion_backend_api {
 
     void (*input_axis)(const struct weston_backend *backend_base, int axisType, float value,
                        bool hasDiscrete, int discrete);
+
+    /**
+     * Asynchronously present a GPU-direct AHardwareBuffer frame. The buffer
+     * remains owned by the backend; buffer_id is stable for its lifetime and
+     * frame_id identifies this handoff. The host must eventually call
+     * release_output_buffer() for every accepted frame.
+     *
+     * Returns true once the host has accepted responsibility for releasing
+     * the frame. Pixman and readback frames continue to use the synchronous
+     * callbacks above.
+     */
+    bool (*notify_output_repaint_buffer_async)(const void* handle,
+                                               AHardwareBuffer* buffer,
+                                               uint32_t buffer_id,
+                                               uint64_t frame_id);
+
+    /**
+     * Return an asynchronously presented buffer to the backend. This must be
+     * called on the compositor thread. Ownership of a non-negative fence_fd
+     * transfers to the backend, including for stale or duplicate releases.
+     * A negative fd means the frame was not sampled or the host completed a
+     * blocking compatibility wait before releasing it.
+     */
+    void (*release_output_buffer)(const struct weston_backend *backend_base,
+                                  uint32_t buffer_id, uint64_t frame_id,
+                                  int fence_fd);
 };
 
 #ifdef  __cplusplus

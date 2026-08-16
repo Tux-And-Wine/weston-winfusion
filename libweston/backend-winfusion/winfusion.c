@@ -30,6 +30,8 @@
 #include "config.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -55,6 +57,30 @@
 #define WINFUSION_HEAD_MODEL "winfusion"
 #define WINFUSION_SEAT_NAME "winfusion"
 #define WINFUSION_TOUCH_DEVICE_PATH "winfusion-touch"
+#define GL_AHB_SLOT_COUNT 3
+
+enum winfusion_ahb_slot_state {
+    WINFUSION_AHB_SLOT_FREE,
+    WINFUSION_AHB_SLOT_RENDERING,
+    WINFUSION_AHB_SLOT_CONSUMER_BUSY,
+    WINFUSION_AHB_SLOT_RELEASE_FENCE,
+};
+
+struct winfusion_output;
+
+struct winfusion_ahb_slot {
+    struct winfusion_output *output;
+    AHardwareBuffer *buffer;
+    weston_renderbuffer_t render_buffer;
+    uint32_t buffer_id;
+    uint64_t frame_id;
+    enum winfusion_ahb_slot_state state;
+    struct wl_event_source *producer_fence_source;
+    int producer_fence_fd;
+    struct wl_event_source *consumer_fence_source;
+    int consumer_fence_fd;
+    struct timespec entry;
+};
 
 struct winfusion_backend {
     struct weston_backend base;
@@ -67,6 +93,8 @@ struct winfusion_backend {
     unsigned int formats_count;
 
     int refresh;
+    struct winfusion_output *output;
+    uint32_t next_buffer_id;
 };
 
 struct winfusion_head {
@@ -81,17 +109,15 @@ struct winfusion_output {
     struct wl_event_source *finish_frame_timer;
     weston_renderbuffer_t render_buffer;
     /* GL AHB present: GPU-direct (preferred) or readback fallback. */
-    AHardwareBuffer *gl_ahb[2];
-    weston_renderbuffer_t gl_ahb_rb[2];
+    struct winfusion_ahb_slot gl_ahb_slots[GL_AHB_SLOT_COUNT];
+    AHardwareBuffer *gl_readback_ahb;
+    weston_renderbuffer_t gl_readback_rb;
     uint32_t *gl_read_pixels; /* tightly packed; only for readback path */
     uint32_t gl_ahb_stride;
-    int gl_ahb_draw;
-    struct wl_event_source *gl_fence_source;
-    int gl_fence_fd;
-    AHardwareBuffer *gl_pending_ahb;
-    struct timespec gl_pending_entry;
+    uint64_t gl_next_frame_id;
     bool gl_use_ahb;
     bool gl_use_gpu_direct;
+    bool gl_use_async;
     bool gl_fence_warned;
     /* Readback path only: the AHB is R8G8B8A8, which as a native uint32 is
      * ABGR8888, so a swizzle is only needed if GL reads back ARGB8888. */
@@ -107,6 +133,8 @@ struct winfusion_output {
     uint64_t stat_present_ns;
     uint64_t stat_idle_ns;
     uint32_t stat_frames;
+    uint32_t stat_pool_stalls;
+    uint32_t stat_stale_releases;
 };
 
 static const uint32_t winfusion_pixel_formats[] = {
@@ -133,6 +161,8 @@ static int winfusion_output_enable_gl_window(struct winfusion_output *);
 static int winfusion_output_disable(struct weston_output *);
 static void winfusion_output_disable_pixman(struct winfusion_output *);
 static void winfusion_output_disable_gl(struct winfusion_output *);
+static void winfusion_release_output_buffer(const struct weston_backend *,
+                                            uint32_t, uint64_t, int);
 static int winfusion_output_set_size(struct weston_output *, int, int);
 static int winfusion_output_start_repaint_loop(struct weston_output *);
 static int winfusion_output_repaint_pixman(struct weston_output *);
@@ -151,6 +181,8 @@ void winfusion_input_axis(const struct weston_backend *, int, float, bool, int);
 
 // common func
 static int finish_frame_handler(void *data);
+static int winfusion_output_producer_fence_handler(int, uint32_t, void *);
+static int winfusion_output_consumer_fence_handler(int, uint32_t, void *);
 static void config_init_to_defaults(struct weston_winfusion_backend_config *);
 static inline struct winfusion_head *
         to_winfusion_head(const struct weston_head *);
@@ -160,6 +192,9 @@ static inline struct winfusion_output *
         to_winfusion_output(const struct weston_output *);
 static inline struct weston_winfusion_backend_api *
         get_winfusion_backend_api(const struct weston_compositor *);
+static struct winfusion_ahb_slot *
+winfusion_output_find_ahb_slot(struct winfusion_output *, uint32_t, uint64_t);
+static bool winfusion_wait_fence_fd(int);
 
 WL_EXPORT int
 weston_backend_init(struct weston_compositor *compositor,
@@ -206,12 +241,16 @@ winfusion_backend_create(struct weston_compositor *compositor,
                          struct weston_winfusion_backend_config *config)
 {
     struct winfusion_backend *backend;
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(compositor);
     int ret;
 
     if (!(backend = zalloc(sizeof(*backend))))
         return NULL;
 
     backend->compositor = compositor;
+    if (api)
+        api->release_output_buffer = winfusion_release_output_buffer;
     wl_list_insert(&compositor->backend_list, &backend->base.link);
 
     backend->base.supported_presentation_clocks =
@@ -303,6 +342,8 @@ winfusion_backend_create(struct weston_compositor *compositor,
     return backend;
 
 err_free:
+    if (api)
+        api->release_output_buffer = NULL;
     wl_list_remove(&backend->base.link);
     free(backend);
     return NULL;
@@ -312,6 +353,8 @@ static void winfusion_backend_destroy(struct weston_backend *backend_base)
 {
     struct winfusion_backend *backend = to_winfusion_backend(backend_base);
     struct weston_compositor *compositor = backend->compositor;
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(compositor);
     struct weston_head *head_base, *head_next;
 
     winfusion_input_destroy(backend);
@@ -325,6 +368,8 @@ static void winfusion_backend_destroy(struct weston_backend *backend_base)
     }
 
     free(backend->formats);
+    if (api)
+        api->release_output_buffer = NULL;
     free(backend);
 }
 
@@ -376,7 +421,12 @@ winfusion_output_create(struct weston_backend * backend_base, const char *name)
     if (!(output = zalloc(sizeof(*output))))
         return NULL;
 
-    output->gl_fence_fd = -1;
+    for (int i = 0; i < GL_AHB_SLOT_COUNT; i++) {
+        output->gl_ahb_slots[i].output = output;
+        output->gl_ahb_slots[i].producer_fence_fd = -1;
+        output->gl_ahb_slots[i].consumer_fence_fd = -1;
+        output->gl_ahb_slots[i].state = WINFUSION_AHB_SLOT_FREE;
+    }
 
     weston_output_init(&output->base, compositor, name);
 
@@ -387,6 +437,7 @@ winfusion_output_create(struct weston_backend * backend_base, const char *name)
     output->base.detach_head = NULL;
 
     output->backend = backend;
+    backend->output = output;
 
     weston_compositor_add_pending_output(&output->base, compositor);
 
@@ -403,6 +454,8 @@ static void winfusion_output_destroy(struct weston_output *output_base)
             get_winfusion_backend_api(output_base->compositor);
 
     winfusion_output_disable(&output->base);
+    if (output->backend->output == output)
+        output->backend->output = NULL;
     weston_output_release(&output->base);
 
     free(output);
@@ -502,51 +555,69 @@ err_renderer:
 }
 
 static void
-winfusion_output_cancel_gl_fence(struct winfusion_output *output)
-{
-    /* A pending fence means the GPU may still reference the renderbuffer.
-     * This path is only used while disabling/destroying the output, so wait
-     * once before releasing the AHB and its EGLImage. The normal repaint path
-     * remains fence-driven and never reaches glFinish(). */
-    if (output->gl_fence_source)
-        glFinish();
-
-    if (output->gl_fence_source) {
-        wl_event_source_remove(output->gl_fence_source);
-        output->gl_fence_source = NULL;
-    }
-    if (output->gl_fence_fd >= 0) {
-        close(output->gl_fence_fd);
-        output->gl_fence_fd = -1;
-    }
-    output->gl_pending_ahb = NULL;
-}
-
-static void
 winfusion_output_release_gl_ahb(struct winfusion_output *output)
 {
+    bool producer_busy = false;
     int i;
 
-    winfusion_output_cancel_gl_fence(output);
+    for (i = 0; i < GL_AHB_SLOT_COUNT; i++) {
+        if (output->gl_ahb_slots[i].producer_fence_source)
+            producer_busy = true;
+    }
 
-    for (i = 0; i < 2; i++) {
-        if (output->gl_ahb_rb[i]) {
+    /* A producer fence means this GL context may still reference a slot.
+     * Teardown is allowed one blocking wait before destroying renderbuffers. */
+    if (producer_busy)
+        glFinish();
+
+    for (i = 0; i < GL_AHB_SLOT_COUNT; i++) {
+        struct winfusion_ahb_slot *slot = &output->gl_ahb_slots[i];
+
+        if (slot->producer_fence_source) {
+            wl_event_source_remove(slot->producer_fence_source);
+            slot->producer_fence_source = NULL;
+        }
+        if (slot->producer_fence_fd >= 0) {
+            close(slot->producer_fence_fd);
+            slot->producer_fence_fd = -1;
+        }
+        if (slot->consumer_fence_source) {
+            wl_event_source_remove(slot->consumer_fence_source);
+            slot->consumer_fence_source = NULL;
+        }
+        if (slot->consumer_fence_fd >= 0) {
+            close(slot->consumer_fence_fd);
+            slot->consumer_fence_fd = -1;
+        }
+        if (slot->render_buffer) {
             output->base.compositor->renderer->destroy_renderbuffer(
-                    output->gl_ahb_rb[i]);
-            output->gl_ahb_rb[i] = NULL;
+                    slot->render_buffer);
+            slot->render_buffer = NULL;
         }
-        if (output->gl_ahb[i]) {
-            AHardwareBuffer_release(output->gl_ahb[i]);
-            output->gl_ahb[i] = NULL;
+        if (slot->buffer) {
+            AHardwareBuffer_release(slot->buffer);
+            slot->buffer = NULL;
         }
+        slot->buffer_id = 0;
+        slot->frame_id = 0;
+        slot->state = WINFUSION_AHB_SLOT_FREE;
+    }
+    if (output->gl_readback_rb) {
+        output->base.compositor->renderer->destroy_renderbuffer(
+                output->gl_readback_rb);
+        output->gl_readback_rb = NULL;
+    }
+    if (output->gl_readback_ahb) {
+        AHardwareBuffer_release(output->gl_readback_ahb);
+        output->gl_readback_ahb = NULL;
     }
     free(output->gl_read_pixels);
     output->gl_read_pixels = NULL;
     output->render_buffer = NULL;
-    output->gl_ahb_draw = 0;
     output->gl_ahb_stride = 0;
     output->gl_use_ahb = false;
     output->gl_use_gpu_direct = false;
+    output->gl_use_async = false;
     output->gl_readback_swizzle = false;
 }
 
@@ -554,6 +625,8 @@ static int winfusion_output_enable_gl_ahb(struct winfusion_output *output)
 {
     const struct weston_mode *mode = output->base.current_mode;
     const struct weston_renderer *renderer = output->base.compositor->renderer;
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(output->base.compositor);
     AHardwareBuffer_Desc desc = {};
     int i;
 
@@ -585,27 +658,39 @@ static int winfusion_output_enable_gl_ahb(struct winfusion_output *output)
         desc.layers = 1;
         desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
         desc.usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
-                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                     AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
 
-        for (i = 0; i < 2; i++) {
-            if (AHardwareBuffer_allocate(&desc, &output->gl_ahb[i])) {
+        for (i = 0; i < GL_AHB_SLOT_COUNT; i++) {
+            struct winfusion_ahb_slot *slot = &output->gl_ahb_slots[i];
+
+            if (AHardwareBuffer_allocate(&desc, &slot->buffer)) {
                 weston_log("Failed to allocate GL AHardwareBuffer[%d]\n", i);
                 goto gpu_fail;
             }
-            output->gl_ahb_rb[i] =
+            slot->render_buffer =
                     renderer->gl->create_ahb_renderbuffer(&output->base,
-                                                          output->gl_ahb[i]);
-            if (!output->gl_ahb_rb[i]) {
+                                                          slot->buffer);
+            if (!slot->render_buffer) {
                 weston_log("Failed to create AHB FBO renderbuffer[%d]\n", i);
                 goto gpu_fail;
             }
+            output->backend->next_buffer_id++;
+            if (!output->backend->next_buffer_id)
+                output->backend->next_buffer_id++;
+            slot->buffer_id = output->backend->next_buffer_id;
+            slot->state = WINFUSION_AHB_SLOT_FREE;
         }
 
-        output->gl_ahb_draw = 0;
-        output->render_buffer = output->gl_ahb_rb[0];
+        output->render_buffer = output->gl_ahb_slots[0].render_buffer;
         output->gl_use_ahb = true;
         output->gl_use_gpu_direct = true;
-        weston_log("GL output using GPU-direct AHardwareBuffer present\n");
+        output->gl_use_async = api &&
+                api->notify_output_repaint_buffer_async &&
+                api->release_output_buffer;
+        weston_log("GL output using GPU-direct AHardwareBuffer present "
+                   "(%s host release)\n",
+                   output->gl_use_async ? "async" : "legacy synchronous");
         return 0;
 
 gpu_fail:
@@ -632,22 +717,21 @@ gpu_fail:
         };
         if (!format)
             goto err;
-        if (AHardwareBuffer_allocate(&desc, &output->gl_ahb[0]))
+        if (AHardwareBuffer_allocate(&desc, &output->gl_readback_ahb))
             goto err;
-        AHardwareBuffer_describe(output->gl_ahb[0], &desc);
+        AHardwareBuffer_describe(output->gl_readback_ahb, &desc);
         output->gl_ahb_stride = desc.stride;
         output->gl_read_pixels =
                 calloc((size_t) mode->width * mode->height, sizeof(uint32_t));
         if (!output->gl_read_pixels)
             goto err;
-        output->gl_ahb_rb[0] = renderer->create_renderbuffer(
+        output->gl_readback_rb = renderer->create_renderbuffer(
                 &output->base, format, output->gl_read_pixels,
                 (int) mode->width * 4, NULL, NULL);
-        if (!output->gl_ahb_rb[0])
+        if (!output->gl_readback_rb)
             goto err;
 
-        output->render_buffer = output->gl_ahb_rb[0];
-        output->gl_ahb_draw = 0;
+        output->render_buffer = output->gl_readback_rb;
         output->gl_use_ahb = true;
         output->gl_use_gpu_direct = false;
         /* The AHB holds R8G8B8A8, i.e. ABGR8888 read as a native uint32.
@@ -693,11 +777,15 @@ static int winfusion_output_enable_gl_window(struct winfusion_output *output)
             .swap_interval_zero = true,
     };
 
-    if (!renderer->gl->output_window_create)
+    if (!renderer->gl->output_window_create) {
+        weston_log("winfusion: direct-window unavailable: renderer has no "
+                   "window-output support\n");
         return -1;
+    }
 
     if (renderer->gl->output_window_create(&output->base, &options) < 0) {
-        weston_log("Failed to create GL window output for Android surface\n");
+        weston_log("winfusion: direct-window unavailable: EGL window "
+                   "creation failed\n");
         return -1;
     }
 
@@ -722,7 +810,11 @@ static int winfusion_output_enable_gl(struct winfusion_output *output)
      * an EGL connection to the same Surface, which is why the Java view
      * leaves its own renderer unstarted for this path.
      */
-    if (api && api->window && winfusion_output_enable_gl_window(output) == 0)
+    if (!api)
+        weston_log("winfusion: direct-window unavailable: no host API\n");
+    else if (!api->window)
+        weston_log("winfusion: direct-window unavailable: no Android window\n");
+    else if (winfusion_output_enable_gl_window(output) == 0)
         return 0;
 
     /* Offscreen fallback for when there is no usable window. */
@@ -932,20 +1024,24 @@ static void winfusion_output_account_frame(struct winfusion_output *output,
         return;
 
     weston_log("winfusion frames: %.1f fps over %.2fs (%s) "
-               "render %.2f ms, present %.2f ms, gap %.2f ms\n",
+               "render %.2f ms, present %.2f ms, gap %.2f ms, "
+               "pool-stalls %u, stale-releases %u\n",
                output->stat_frames * 1000000000.0 / (double) elapsed_ns,
                elapsed_ns / 1000000000.0,
                output->gl_use_window ? "window" :
                output->gl_use_gpu_direct ? "ahb-direct" : "ahb-readback",
                output->stat_render_ns / 1000000.0 / output->stat_frames,
                output->stat_present_ns / 1000000.0 / output->stat_frames,
-               output->stat_idle_ns / 1000000.0 / output->stat_frames);
+               output->stat_idle_ns / 1000000.0 / output->stat_frames,
+               output->stat_pool_stalls, output->stat_stale_releases);
 
     output->stat_since = *presented;
     output->stat_render_ns = 0;
     output->stat_present_ns = 0;
     output->stat_idle_ns = 0;
     output->stat_frames = 0;
+    output->stat_pool_stalls = 0;
+    output->stat_stale_releases = 0;
 }
 
 static void
@@ -964,49 +1060,124 @@ winfusion_output_notify_ahb(struct winfusion_output *output,
         api->notify_output_repaint_pixman(api->handle, buffer);
 }
 
-static int
-winfusion_output_gl_fence_handler(int fd, uint32_t mask, void *data)
+static struct winfusion_ahb_slot *
+winfusion_output_find_ahb_slot(struct winfusion_output *output,
+                               uint32_t buffer_id, uint64_t frame_id)
 {
-    struct winfusion_output *output = data;
-    AHardwareBuffer *buffer = output->gl_pending_ahb;
+    for (int i = 0; i < GL_AHB_SLOT_COUNT; i++) {
+        struct winfusion_ahb_slot *slot = &output->gl_ahb_slots[i];
+
+        if (slot->buffer_id == buffer_id && slot->frame_id == frame_id &&
+            slot->state != WINFUSION_AHB_SLOT_FREE)
+            return slot;
+    }
+    return NULL;
+}
+
+static bool
+winfusion_wait_fence_fd(int fd)
+{
+    struct pollfd pfd = {
+            .fd = fd,
+            .events = POLLIN,
+    };
+    int ret;
+
+    do {
+        ret = poll(&pfd, 1, -1);
+    } while (ret < 0 && errno == EINTR);
+
+    return ret > 0 && (pfd.revents & POLLIN);
+}
+
+static void
+winfusion_output_finish_slot(struct winfusion_ahb_slot *slot)
+{
+    struct winfusion_output *output = slot->output;
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(output->base.compositor);
     struct timespec rendered, presented, now;
-
-    (void) mask;
-    assert(fd == output->gl_fence_fd);
-
-    wl_event_source_remove(output->gl_fence_source);
-    output->gl_fence_source = NULL;
-    output->gl_fence_fd = -1;
-    output->gl_pending_ahb = NULL;
-    close(fd);
+    bool accepted = false;
 
     clock_gettime(CLOCK_MONOTONIC, &rendered);
-    winfusion_output_notify_ahb(output, buffer);
+    if (output->gl_use_async && api &&
+        api->notify_output_repaint_buffer_async) {
+        slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
+        accepted = api->notify_output_repaint_buffer_async(
+                api->handle, slot->buffer, slot->buffer_id, slot->frame_id);
+    } else {
+        winfusion_output_notify_ahb(output, slot->buffer);
+        slot->state = WINFUSION_AHB_SLOT_FREE;
+        accepted = true;
+    }
     clock_gettime(CLOCK_MONOTONIC, &presented);
-    winfusion_output_account_frame(output, &output->gl_pending_entry,
-                                   &rendered, &presented);
+    winfusion_output_account_frame(output, &slot->entry, &rendered,
+                                   &presented);
+
+    if (!accepted)
+        slot->state = WINFUSION_AHB_SLOT_FREE;
 
     weston_compositor_read_presentation_clock(output->base.compositor, &now);
     weston_output_finish_frame(&output->base, &now,
                                WESTON_FINISH_FRAME_TEARING);
+}
+
+static int
+winfusion_output_producer_fence_handler(int fd, uint32_t mask, void *data)
+{
+    struct winfusion_ahb_slot *slot = data;
+
+    assert(fd == slot->producer_fence_fd);
+
+    if (!(mask & WL_EVENT_READABLE))
+        glFinish();
+
+    wl_event_source_remove(slot->producer_fence_source);
+    slot->producer_fence_source = NULL;
+    slot->producer_fence_fd = -1;
+    close(fd);
+
+    winfusion_output_finish_slot(slot);
+    return 0;
+}
+
+static int
+winfusion_output_consumer_fence_handler(int fd, uint32_t mask, void *data)
+{
+    struct winfusion_ahb_slot *slot = data;
+    struct winfusion_output *output = slot->output;
+
+    assert(fd == slot->consumer_fence_fd);
+
+    wl_event_source_remove(slot->consumer_fence_source);
+    slot->consumer_fence_source = NULL;
+    if (!(mask & WL_EVENT_READABLE) && !winfusion_wait_fence_fd(fd)) {
+        weston_log("winfusion: consumer fence failed; slot %u will not "
+                   "be reused\n", slot->buffer_id);
+        return 0;
+    }
+    slot->consumer_fence_fd = -1;
+    close(fd);
+    slot->state = WINFUSION_AHB_SLOT_FREE;
+    if (output->base.enabled)
+        weston_output_schedule_repaint(&output->base);
 
     return 0;
 }
 
 static bool
 winfusion_output_schedule_gl_fence(struct winfusion_output *output,
-                                   AHardwareBuffer *buffer,
-                                   const struct timespec *entry)
+                                   struct winfusion_ahb_slot *slot)
 {
     const struct weston_renderer *renderer =
             output->base.compositor->renderer;
     struct wl_event_loop *loop;
     int fd;
 
-    assert(!output->gl_fence_source);
-    assert(output->gl_fence_fd < 0);
+    assert(!slot->producer_fence_source);
+    assert(slot->producer_fence_fd < 0);
 
-    if (!buffer)
+    if (!slot->buffer)
         return false;
 
     if (!renderer->gl->create_fence_fd)
@@ -1017,20 +1188,73 @@ winfusion_output_schedule_gl_fence(struct winfusion_output *output,
         return false;
 
     loop = wl_display_get_event_loop(output->base.compositor->wl_display);
-    output->gl_fence_fd = fd;
-    output->gl_pending_ahb = buffer;
-    output->gl_pending_entry = *entry;
-    output->gl_fence_source = wl_event_loop_add_fd(
+    slot->producer_fence_fd = fd;
+    slot->producer_fence_source = wl_event_loop_add_fd(
             loop, fd, WL_EVENT_READABLE,
-            winfusion_output_gl_fence_handler, output);
-    if (!output->gl_fence_source) {
+            winfusion_output_producer_fence_handler, slot);
+    if (!slot->producer_fence_source) {
         close(fd);
-        output->gl_fence_fd = -1;
-        output->gl_pending_ahb = NULL;
+        slot->producer_fence_fd = -1;
         return false;
     }
 
     return true;
+}
+
+static void
+winfusion_release_output_buffer(const struct weston_backend *backend_base,
+                                uint32_t buffer_id, uint64_t frame_id,
+                                int fence_fd)
+{
+    struct winfusion_backend *backend = to_winfusion_backend(backend_base);
+    struct winfusion_output *output = backend->output;
+    struct winfusion_ahb_slot *slot;
+    struct wl_event_loop *loop;
+
+    if (!output || !output->gl_use_async || !output->gl_use_gpu_direct)
+        goto stale;
+
+    slot = winfusion_output_find_ahb_slot(output, buffer_id, frame_id);
+    if (!slot || slot->state != WINFUSION_AHB_SLOT_CONSUMER_BUSY)
+        goto stale;
+
+    if (fence_fd < 0) {
+        slot->state = WINFUSION_AHB_SLOT_FREE;
+        if (output->base.enabled)
+            weston_output_schedule_repaint(&output->base);
+        return;
+    }
+
+    loop = wl_display_get_event_loop(output->base.compositor->wl_display);
+    slot->consumer_fence_fd = fence_fd;
+    slot->state = WINFUSION_AHB_SLOT_RELEASE_FENCE;
+    slot->consumer_fence_source = wl_event_loop_add_fd(
+            loop, fence_fd, WL_EVENT_READABLE,
+            winfusion_output_consumer_fence_handler, slot);
+    if (slot->consumer_fence_source)
+        return;
+
+    /* Without an event source the fence still owns consumer completion.
+     * Wait here rather than making the slot reusable prematurely. */
+    {
+        if (winfusion_wait_fence_fd(fence_fd)) {
+            close(fence_fd);
+            slot->consumer_fence_fd = -1;
+            slot->state = WINFUSION_AHB_SLOT_FREE;
+            if (output->base.enabled)
+                weston_output_schedule_repaint(&output->base);
+        } else {
+            weston_log("winfusion: failed to wait for consumer fence; "
+                       "slot %u will not be reused\n", buffer_id);
+        }
+    }
+    return;
+
+stale:
+    if (output)
+        output->stat_stale_releases++;
+    if (fence_fd >= 0)
+        close(fence_fd);
 }
 
 static int winfusion_output_repaint_gl(struct weston_output *output_base)
@@ -1039,13 +1263,36 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
     struct weston_compositor *compositor;
     weston_renderbuffer_t render_buffer = NULL;
     AHardwareBuffer *present_ahb = NULL;
+    struct winfusion_ahb_slot *slot = NULL;
     struct timespec t_entry, t_rendered, t_presented;
     pixman_region32_t damage;
-    int draw;
 
     compositor = output->base.compositor;
 
     clock_gettime(CLOCK_MONOTONIC, &t_entry);
+
+    if (output->gl_use_ahb && output->gl_use_gpu_direct) {
+        for (int i = 0; i < GL_AHB_SLOT_COUNT; i++) {
+            if (output->gl_ahb_slots[i].state ==
+                WINFUSION_AHB_SLOT_FREE) {
+                slot = &output->gl_ahb_slots[i];
+                break;
+            }
+        }
+        if (!slot) {
+            output->stat_pool_stalls++;
+            weston_output_arm_frame_timer(output_base,
+                                          output->finish_frame_timer);
+            return 0;
+        }
+
+        output->gl_next_frame_id++;
+        if (!output->gl_next_frame_id)
+            output->gl_next_frame_id++;
+        slot->frame_id = output->gl_next_frame_id;
+        slot->entry = t_entry;
+        slot->state = WINFUSION_AHB_SLOT_RENDERING;
+    }
 
     pixman_region32_init(&damage);
     weston_output_flush_damage_for_primary_plane(output_base, &damage);
@@ -1069,13 +1316,11 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
     }
 
     if (output->gl_use_ahb && output->gl_use_gpu_direct) {
-        draw = output->gl_ahb_draw;
-        render_buffer = output->gl_ahb_rb[draw];
+        render_buffer = slot->render_buffer;
         compositor->renderer->repaint_output(output_base, &damage,
                                              render_buffer);
-        present_ahb = output->gl_ahb[draw];
-        output->gl_ahb_draw = 1 - draw;
-        output->render_buffer = output->gl_ahb_rb[output->gl_ahb_draw];
+        present_ahb = slot->buffer;
+        output->render_buffer = render_buffer;
     } else if (output->gl_use_ahb && output->render_buffer &&
                output->gl_read_pixels) {
         render_buffer = output->render_buffer;
@@ -1084,7 +1329,7 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
         {
             void *dst = NULL;
             int ret = AHardwareBuffer_lock(
-                    output->gl_ahb[0],
+                    output->gl_readback_ahb,
                     AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
                     -1, NULL, &dst);
             if (!ret && dst) {
@@ -1094,8 +1339,8 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
                         (uint32_t) output->base.current_mode->width,
                         (uint32_t) output->base.current_mode->height,
                         output->gl_readback_swizzle);
-                AHardwareBuffer_unlock(output->gl_ahb[0], NULL);
-                present_ahb = output->gl_ahb[0];
+                AHardwareBuffer_unlock(output->gl_readback_ahb, NULL);
+                present_ahb = output->gl_readback_ahb;
             }
         }
     } else {
@@ -1105,7 +1350,7 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
     pixman_region32_fini(&damage);
 
     if (output->gl_use_gpu_direct &&
-        winfusion_output_schedule_gl_fence(output, present_ahb, &t_entry))
+        winfusion_output_schedule_gl_fence(output, slot))
         return 0;
 
     if (output->gl_use_gpu_direct) {
@@ -1115,14 +1360,13 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
             output->gl_fence_warned = true;
         }
         glFinish();
+        winfusion_output_finish_slot(slot);
+        return 0;
     }
 
     clock_gettime(CLOCK_MONOTONIC, &t_rendered);
 
-    if (output->gl_use_gpu_direct)
-        wl_event_source_timer_update(output->finish_frame_timer, 1);
-    else
-        weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
+    weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
 
     winfusion_output_notify_ahb(output, present_ahb);
 
