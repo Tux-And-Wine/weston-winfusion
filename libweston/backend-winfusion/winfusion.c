@@ -657,9 +657,14 @@ static int winfusion_output_enable_gl_ahb(struct winfusion_output *output)
         desc.height = mode->height;
         desc.layers = 1;
         desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        /* GPU-direct slots are only ever sampled by the host through an
+         * EGLImage, which requires the same extensions that made
+         * create_ahb_renderbuffer() succeed in the first place. CPU_READ is
+         * deliberately absent: it would force the allocator into a
+         * CPU-readable heap and add GPU writeback cost for nothing. The
+         * readback fallback below uses its own buffer with CPU_READ. */
         desc.usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
-                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
-                     AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
+                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
 
         for (i = 0; i < GL_AHB_SLOT_COUNT; i++) {
             struct winfusion_ahb_slot *slot = &output->gl_ahb_slots[i];
@@ -1096,7 +1101,7 @@ winfusion_output_finish_slot(struct winfusion_ahb_slot *slot)
     struct winfusion_output *output = slot->output;
     struct weston_winfusion_backend_api *api =
             get_winfusion_backend_api(output->base.compositor);
-    struct timespec rendered, presented, now;
+    struct timespec rendered, presented;
     bool accepted = false;
 
     clock_gettime(CLOCK_MONOTONIC, &rendered);
@@ -1117,9 +1122,13 @@ winfusion_output_finish_slot(struct winfusion_ahb_slot *slot)
     if (!accepted)
         slot->state = WINFUSION_AHB_SLOT_FREE;
 
-    weston_compositor_read_presentation_clock(output->base.compositor, &now);
-    weston_output_finish_frame(&output->base, &now,
-                               WESTON_FINISH_FRAME_TEARING);
+    /* Pace presentation at the configured refresh rate instead of finishing
+     * the frame with WESTON_FINISH_FRAME_TEARING: tearing flags make the
+     * core schedule the next repaint immediately (next_present = now), which
+     * turns the async AHB path into an uncontrolled tight repaint loop that
+     * bypasses the output refresh. finish_frame_handler() reports this frame
+     * through weston_output_finish_frame_from_timer(). */
+    weston_output_arm_frame_timer(&output->base, output->finish_frame_timer);
 }
 
 static int
