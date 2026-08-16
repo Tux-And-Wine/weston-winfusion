@@ -3279,6 +3279,7 @@ weston_buffer_create_solid_rgba(struct weston_compositor *compositor,
 	}
 
 	wl_signal_init(&buffer->destroy_signal);
+	wl_list_init(&buffer->drm_syncobj_release_list);
 	buffer->type = WESTON_BUFFER_SOLID;
 	buffer->width = 1;
 	buffer->height = 1;
