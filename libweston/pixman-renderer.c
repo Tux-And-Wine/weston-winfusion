@@ -654,21 +654,36 @@ pixman_renderer_lock_ahardwarebuffer(struct weston_output *output,
 }
 
 static bool
-pixman_renderer_unlock_ahardwarebuffer(weston_renderbuffer_t renderbuffer)
+pixman_renderer_unlock_ahardwarebuffer(weston_renderbuffer_t renderbuffer,
+				       int *release_fence_fd)
 {
 	struct pixman_renderbuffer *rb =
 		(struct pixman_renderbuffer *) renderbuffer;
+	int fence_fd = -1;
 	int ret;
 
-	if (!rb->ahb || !rb->ahb_locked)
+	if (release_fence_fd)
+		*release_fence_fd = -1;
+
+	if (!rb->ahb)
 		return true;
+	if (!rb->ahb_locked)
+		return false;
 
-	ret = AHardwareBuffer_unlock(rb->ahb, NULL);
-	rb->ahb_locked = false;
-	if (ret)
+	ret = AHardwareBuffer_unlock(rb->ahb, &fence_fd);
+	if (ret) {
+		if (fence_fd >= 0)
+			close(fence_fd);
 		weston_log("Failed to unlock AHardwareBuffer: %d\n", ret);
+		return false;
+	}
 
-	return ret == 0;
+	rb->ahb_locked = false;
+	if (release_fence_fd)
+		*release_fence_fd = fence_fd;
+	else if (fence_fd >= 0)
+		close(fence_fd);
+	return rb->image != NULL;
 }
 
 static AHardwareBuffer *
@@ -1050,7 +1065,7 @@ pixman_renderbuffer_fini(struct pixman_renderbuffer *renderbuffer)
 #ifdef __WINFUSION__
 	if (renderbuffer->ahb_locked)
 		pixman_renderer_unlock_ahardwarebuffer(
-			(weston_renderbuffer_t) renderbuffer);
+			(weston_renderbuffer_t) renderbuffer, NULL);
 #endif
 	if (renderbuffer->image)
 		pixman_image_unref(renderbuffer->image);
