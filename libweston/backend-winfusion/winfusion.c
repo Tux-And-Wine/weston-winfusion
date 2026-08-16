@@ -38,6 +38,7 @@
 #include <libweston/backend-winfusion.h>
 #include <libweston/windowed-output-api.h>
 #include "linux-explicit-synchronization.h"
+#include "linux-drm-syncobj.h"
 #include "pixel-formats.h"
 #include "pixman-renderer.h"
 #include "shared/weston-drm-fourcc.h"
@@ -271,8 +272,12 @@ winfusion_backend_create(struct weston_compositor *compositor,
             weston_log("Error: initializing explicit "
                        " synchronization support failed.\n");
 
-        /* Only GL can import and sample the private AHardwareBuffer wl_buffer. */
         if (compositor->renderer->type == WESTON_RENDERER_GL) {
+            if ((compositor->capabilities & WESTON_CAP_EXPLICIT_SYNC) &&
+                linux_drm_syncobj_setup(
+                    compositor, gl_renderer_get_drm_device(compositor)) < 0)
+                weston_log("winfusion: linux-drm-syncobj-v1 unavailable\n");
+
             if (winfusion_ahb_setup(compositor) < 0)
                 weston_log("Error: initializing winfusion AHB buffers failed.\n");
         }

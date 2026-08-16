@@ -216,3 +216,6 @@ struct gl_renderer_interface {
 				   AHardwareBuffer *ahb);
 #endif
 };
+
+const char *
+gl_renderer_get_drm_device(struct weston_compositor *compositor);

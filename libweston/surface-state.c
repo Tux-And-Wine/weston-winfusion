@@ -36,6 +36,7 @@
 #include "backend.h"
 #include "color-representation.h"
 #include "pixel-formats.h"
+#include "linux-drm-syncobj.h"
 #include "shared/fd-util.h"
 #include "shared/timespec-util.h"
 #include "shared/weston-assert.h"
@@ -150,6 +151,7 @@ weston_surface_state_init(struct weston_surface *surface,
 	state->buffer_viewport.surface.width = -1;
 
 	state->acquire_fence_fd = -1;
+	linux_drm_syncobj_state_init(state);
 
 	state->desired_protection = WESTON_HDCP_DISABLE;
 	state->protection_mode = WESTON_SURFACE_PROTECTION_MODE_RELAXED;
@@ -191,6 +193,7 @@ weston_surface_state_fini(struct weston_surface_state *state)
 
 	fd_clear(&state->acquire_fence_fd);
 	weston_buffer_release_reference(&state->buffer_release_ref, NULL);
+	linux_drm_syncobj_state_fini(state);
 
 	weston_color_profile_unref(state->color_profile);
 	state->color_profile = NULL;
@@ -409,6 +412,7 @@ weston_surface_apply_state(struct weston_surface *surface,
 					   &state->buffer_release_ref);
 
 		status |= weston_surface_attach(surface, state, status);
+		linux_drm_syncobj_surface_apply(surface, state);
 	} else if (status & WESTON_SURFACE_DIRTY_SIZE && surface->buffer_ref.buffer) {
 		bool size_ok;
 
@@ -685,6 +689,7 @@ weston_surface_state_merge_from(struct weston_surface_state *dst,
 		/* zwp_surface_synchronization_v1.get_release */
 		weston_buffer_release_move(&dst->buffer_release_ref,
 					   &src->buffer_release_ref);
+		linux_drm_syncobj_state_move(dst, src);
 	}
 	dst->desired_protection = src->desired_protection;
 	dst->protection_mode = src->protection_mode;

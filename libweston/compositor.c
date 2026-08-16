@@ -72,6 +72,7 @@
 #include "xdg-output-unstable-v1-server-protocol.h"
 #include "linux-explicit-synchronization-unstable-v1-server-protocol.h"
 #include "linux-explicit-synchronization.h"
+#include "linux-drm-syncobj.h"
 #include "single-pixel-buffer-v1-server-protocol.h"
 #include "shared/fd-util.h"
 #include "shared/helpers.h"
@@ -2972,6 +2973,7 @@ destroy_surface(struct wl_resource *resource)
 		wl_resource_set_user_data(surface->synchronization_resource,
 					  NULL);
 	}
+	linux_drm_syncobj_surface_destroy(surface);
 
 	if (surface->color_representation_resource) {
 		wl_resource_set_user_data(surface->color_representation_resource,
@@ -3052,6 +3054,7 @@ weston_buffer_from_resource(struct weston_compositor *ec,
 
 	buffer->resource = resource;
 	wl_signal_init(&buffer->destroy_signal);
+	wl_list_init(&buffer->drm_syncobj_release_list);
 	buffer->destroy_listener.notify = weston_buffer_destroy_handler;
 	wl_resource_add_destroy_listener(resource, &buffer->destroy_listener);
 
@@ -3172,6 +3175,8 @@ weston_buffer_reference(struct weston_buffer_reference *ref,
 	if (old_ref.type == BUFFER_MAY_BE_ACCESSED) {
 		assert(old_ref.buffer->busy_count > 0);
 		old_ref.buffer->busy_count--;
+		if (old_ref.buffer->busy_count == 0)
+			linux_drm_syncobj_buffer_release(old_ref.buffer, -1);
 
 		/* If the wl_buffer lives, then hold on to the weston_buffer,
 		 * but send a release event to the client */
@@ -5358,6 +5363,9 @@ surface_commit(struct wl_client *client, struct wl_resource *resource)
 			wl_resource_get_id(resource));
 		return;
 	}
+
+	if (!linux_drm_syncobj_surface_commit(surface))
+		return;
 
 	if (!weston_surface_check_pending_color_representation_valid(surface))
 		return;

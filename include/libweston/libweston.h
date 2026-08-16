@@ -101,6 +101,8 @@ struct pixel_format_info;
 struct weston_output_capture_info;
 struct weston_output_color_outcome;
 struct weston_tearing_control;
+struct weston_drm_syncobj_surface;
+struct weston_drm_syncobj_timeline;
 struct di_info;
 
 enum weston_keyboard_modifier {
@@ -1698,6 +1700,7 @@ struct weston_buffer {
 
 	void *renderer_private;
 	void *backend_private;
+	struct wl_list drm_syncobj_release_list;
 
 	const struct pixel_format_info *pixel_format;
 	uint64_t format_modifier;
@@ -1950,6 +1953,10 @@ struct weston_surface_state {
 
 	/* zwp_surface_synchronization_v1.get_release */
 	struct weston_buffer_release_reference buffer_release_ref;
+	struct weston_drm_syncobj_timeline *drm_syncobj_acquire_timeline;
+	uint64_t drm_syncobj_acquire_point;
+	struct weston_drm_syncobj_timeline *drm_syncobj_release_timeline;
+	uint64_t drm_syncobj_release_point;
 
 	/* weston_protected_surface.set_type */
 	enum weston_hdcp_protection desired_protection;
@@ -2125,6 +2132,7 @@ struct weston_surface {
 	struct wl_resource *synchronization_resource;
 	int acquire_fence_fd;
 	struct weston_buffer_release_reference buffer_release_ref;
+	struct weston_drm_syncobj_surface *drm_syncobj_surface;
 
 	struct weston_dmabuf_feedback *dmabuf_feedback;
 

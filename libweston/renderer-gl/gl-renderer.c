@@ -61,6 +61,7 @@
 #include "linux-dmabuf-unstable-v1-server-protocol.h"
 #include "winfusion-ahb.h"
 #include "linux-explicit-synchronization.h"
+#include "linux-drm-syncobj.h"
 #include "output-capture.h"
 #include "pixel-formats.h"
 #include "weston-trace.h"
@@ -2930,7 +2931,9 @@ update_buffer_release_fences(struct weston_compositor *compositor,
 		gs = get_surface_state(pnode->surface);
 		buffer_release = gs->buffer_release_ref.buffer_release;
 
-		if (!gs->used_in_output_repaint || !buffer_release)
+		if (!gs->used_in_output_repaint ||
+		    (!buffer_release &&
+		     wl_list_empty(&gs->buffer_ref.buffer->drm_syncobj_release_list)))
 			continue;
 
 		fence_fd = gl_renderer_create_fence_fd(output);
@@ -2941,12 +2944,24 @@ update_buffer_release_fences(struct weston_compositor *compositor,
 		 * client.
 		 */
 		if (fence_fd == -1) {
-			linux_explicit_synchronization_send_server_error(
-				buffer_release->resource,
-				"Failed to create release fence");
-			fd_clear(&buffer_release->fence_fd);
+			if (buffer_release) {
+				linux_explicit_synchronization_send_server_error(
+					buffer_release->resource,
+					"Failed to create release fence");
+				fd_clear(&buffer_release->fence_fd);
+			}
+			if (!wl_list_empty(&gs->buffer_ref.buffer->drm_syncobj_release_list))
+				if (gs->buffer_ref.buffer->resource)
+					weston_buffer_send_server_error(gs->buffer_ref.buffer,
+						"Failed to create syncobj release fence");
 			continue;
 		}
+
+		if (!linux_drm_syncobj_buffer_release(gs->buffer_ref.buffer,
+						      fence_fd))
+			if (gs->buffer_ref.buffer->resource)
+				weston_buffer_send_server_error(gs->buffer_ref.buffer,
+					"Failed to import syncobj release fence");
 
 		/* At the moment it is safe to just replace the fence_fd,
 		 * discarding the previous one:
@@ -2969,7 +2984,10 @@ update_buffer_release_fences(struct weston_compositor *compositor,
 		 * fences from other sources (e.g., plane out-fences), we will
 		 * need to merge fences instead.
 		 */
-		fd_update(&buffer_release->fence_fd, fence_fd);
+		if (buffer_release)
+			fd_update(&buffer_release->fence_fd, fence_fd);
+		else
+			close(fence_fd);
 	}
 }
 
@@ -5496,6 +5514,18 @@ gl_renderer_destroy(struct weston_compositor *ec)
 	weston_log_scope_destroy(gr->paint_node_scope);
 	free(gr);
 	ec->renderer = NULL;
+}
+
+const char *
+gl_renderer_get_drm_device(struct weston_compositor *compositor)
+{
+	struct gl_renderer *gr;
+
+	if (!compositor || !compositor->renderer ||
+	    compositor->renderer->type != WESTON_RENDERER_GL)
+		return NULL;
+	gr = get_renderer(compositor);
+	return gr->drm_device;
 }
 
 static int
