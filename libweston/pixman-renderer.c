@@ -619,8 +619,10 @@ pixman_renderer_lock_ahardwarebuffer(struct weston_output *output,
 	void *lock_addr = NULL;
 	int ret;
 
-	if (!rb->ahb || rb->ahb_locked)
+	if (!rb->ahb)
 		return true;
+	if (rb->ahb_locked)
+		return rb->image != NULL;
 
 	ret = AHardwareBuffer_lock(rb->ahb,
 				   AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
@@ -630,6 +632,7 @@ pixman_renderer_lock_ahardwarebuffer(struct weston_output *output,
 		weston_log("Failed to lock AHardwareBuffer: %d\n", ret);
 		return false;
 	}
+	rb->ahb_locked = true;
 
 	if (lock_addr != rb->ahb_locked_addr || !rb->image) {
 		if (rb->image)
@@ -641,7 +644,12 @@ pixman_renderer_lock_ahardwarebuffer(struct weston_output *output,
 			output->current_mode->height,
 			lock_addr, rb->ahb_stride * 4);
 		if (!rb->image) {
-			AHardwareBuffer_unlock(rb->ahb, NULL);
+			ret = AHardwareBuffer_unlock(rb->ahb, NULL);
+			if (!ret)
+				rb->ahb_locked = false;
+			else
+				weston_log("Failed to unlock AHardwareBuffer: %d\n",
+					   ret);
 			weston_log("Failed to create pixman image for AHardwareBuffer\n");
 			return false;
 		}
@@ -649,7 +657,6 @@ pixman_renderer_lock_ahardwarebuffer(struct weston_output *output,
 		rb->ahb_locked_addr = lock_addr;
 	}
 
-	rb->ahb_locked = true;
 	return true;
 }
 
@@ -660,15 +667,19 @@ pixman_renderer_unlock_ahardwarebuffer(weston_renderbuffer_t renderbuffer)
 		(struct pixman_renderbuffer *) renderbuffer;
 	int ret;
 
-	if (!rb->ahb || !rb->ahb_locked)
+	if (!rb->ahb)
 		return true;
+	if (!rb->ahb_locked)
+		return false;
 
 	ret = AHardwareBuffer_unlock(rb->ahb, NULL);
-	rb->ahb_locked = false;
-	if (ret)
+	if (ret) {
 		weston_log("Failed to unlock AHardwareBuffer: %d\n", ret);
+		return false;
+	}
 
-	return ret == 0;
+	rb->ahb_locked = false;
+	return rb->image != NULL;
 }
 
 static AHardwareBuffer *

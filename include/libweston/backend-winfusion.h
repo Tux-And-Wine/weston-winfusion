@@ -107,14 +107,14 @@ struct weston_winfusion_backend_api {
                        bool hasDiscrete, int discrete);
 
     /**
-     * Asynchronously present a GPU-direct AHardwareBuffer frame. The buffer
-     * remains owned by the backend; buffer_id is stable for its lifetime and
+     * Asynchronously present a reusable AHardwareBuffer frame. The buffer
+     * remains owned by Weston; buffer_id is stable for its lifetime and
      * frame_id identifies this handoff. The host must eventually call
      * release_output_buffer() for every accepted frame.
      *
      * Returns true once the host has accepted responsibility for releasing
-     * the frame. Pixman and readback frames continue to use the synchronous
-     * callbacks above.
+     * the frame. Pixman may use this callback when the async contract is
+     * available; GL readback and legacy paths remain synchronous.
      */
     bool (*notify_output_repaint_buffer_async)(const void* handle,
                                                AHardwareBuffer* buffer,
