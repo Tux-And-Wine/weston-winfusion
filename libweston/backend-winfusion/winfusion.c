@@ -64,6 +64,7 @@ enum winfusion_ahb_slot_state {
     WINFUSION_AHB_SLOT_RENDERING,
     WINFUSION_AHB_SLOT_CONSUMER_BUSY,
     WINFUSION_AHB_SLOT_RELEASE_FENCE,
+    WINFUSION_AHB_SLOT_QUARANTINED,
 };
 
 struct winfusion_output;
@@ -139,6 +140,7 @@ struct winfusion_output {
     uint32_t stat_frames;
     uint32_t stat_pool_stalls;
     uint32_t stat_stale_releases;
+    uint32_t stat_consumer_fence_failures;
 };
 
 static const uint32_t winfusion_pixel_formats[] = {
@@ -200,7 +202,14 @@ static struct winfusion_ahb_slot *
 winfusion_output_find_ahb_slot(struct winfusion_output *, uint32_t, uint64_t);
 static void winfusion_output_release_ahb_slots(struct winfusion_output *);
 static void winfusion_output_finish_slot(struct winfusion_ahb_slot *);
-static bool winfusion_wait_fence_fd(int);
+static uint32_t winfusion_output_count_quarantined_slots(
+        struct winfusion_output *);
+static void winfusion_output_clear_consumer_fence(struct winfusion_ahb_slot *);
+static void winfusion_output_finish_consumer_fence(struct winfusion_ahb_slot *);
+static void winfusion_output_quarantine_slot(struct winfusion_ahb_slot *,
+                                             const char *, unsigned int,
+                                             int);
+static bool winfusion_wait_fence_fd(int, short *, int *);
 
 WL_EXPORT int
 weston_backend_init(struct weston_compositor *compositor,
@@ -619,14 +628,7 @@ winfusion_output_release_ahb_slots(struct winfusion_output *output)
             close(slot->producer_fence_fd);
             slot->producer_fence_fd = -1;
         }
-        if (slot->consumer_fence_source) {
-            wl_event_source_remove(slot->consumer_fence_source);
-            slot->consumer_fence_source = NULL;
-        }
-        if (slot->consumer_fence_fd >= 0) {
-            close(slot->consumer_fence_fd);
-            slot->consumer_fence_fd = -1;
-        }
+        winfusion_output_clear_consumer_fence(slot);
         if (slot->render_buffer) {
             output->base.compositor->renderer->destroy_renderbuffer(
                     slot->render_buffer);
@@ -1077,6 +1079,7 @@ static void winfusion_output_account_frame(struct winfusion_output *output,
                                            const struct timespec *presented)
 {
     int64_t elapsed_ns;
+    uint32_t quarantined_slots;
 
     if (output->stat_prev_present.tv_sec || output->stat_prev_present.tv_nsec)
         output->stat_idle_ns += (uint64_t)
@@ -1095,9 +1098,12 @@ static void winfusion_output_account_frame(struct winfusion_output *output,
     if (elapsed_ns < 1000000000)
         return;
 
+    quarantined_slots = winfusion_output_count_quarantined_slots(output);
+
     weston_log("winfusion frames: %.1f fps over %.2fs (%s) "
                "render %.2f ms, present %.2f ms, gap %.2f ms, "
-               "pool-stalls %u, stale-releases %u\n",
+               "pool-stalls %u, stale-releases %u, "
+               "consumer-fence-failures %u, quarantined %u\n",
                output->stat_frames * 1000000000.0 / (double) elapsed_ns,
                elapsed_ns / 1000000000.0,
                output->base.compositor->renderer->type ==
@@ -1107,7 +1113,8 @@ static void winfusion_output_account_frame(struct winfusion_output *output,
                output->stat_render_ns / 1000000.0 / output->stat_frames,
                output->stat_present_ns / 1000000.0 / output->stat_frames,
                output->stat_idle_ns / 1000000.0 / output->stat_frames,
-               output->stat_pool_stalls, output->stat_stale_releases);
+               output->stat_pool_stalls, output->stat_stale_releases,
+               output->stat_consumer_fence_failures, quarantined_slots);
 
     output->stat_since = *presented;
     output->stat_render_ns = 0;
@@ -1116,6 +1123,7 @@ static void winfusion_output_account_frame(struct winfusion_output *output,
     output->stat_frames = 0;
     output->stat_pool_stalls = 0;
     output->stat_stale_releases = 0;
+    output->stat_consumer_fence_failures = 0;
 }
 
 static void
@@ -1148,8 +1156,70 @@ winfusion_output_find_ahb_slot(struct winfusion_output *output,
     return NULL;
 }
 
+static void
+winfusion_output_clear_consumer_fence(struct winfusion_ahb_slot *slot)
+{
+    int fd = slot->consumer_fence_fd;
+
+    if (slot->consumer_fence_source) {
+        wl_event_source_remove(slot->consumer_fence_source);
+        slot->consumer_fence_source = NULL;
+    }
+    slot->consumer_fence_fd = -1;
+    if (fd >= 0)
+        close(fd);
+}
+
+static uint32_t
+winfusion_output_count_quarantined_slots(struct winfusion_output *output)
+{
+    uint32_t count = 0;
+
+    for (int i = 0; i < AHB_SLOT_COUNT; i++) {
+        if (output->ahb_slots[i].state ==
+            WINFUSION_AHB_SLOT_QUARANTINED)
+            count++;
+    }
+
+    return count;
+}
+
+static void
+winfusion_output_finish_consumer_fence(struct winfusion_ahb_slot *slot)
+{
+    struct winfusion_output *output = slot->output;
+
+    winfusion_output_clear_consumer_fence(slot);
+    slot->state = WINFUSION_AHB_SLOT_FREE;
+    if (output->base.enabled)
+        weston_output_schedule_repaint(&output->base);
+}
+
+static void
+winfusion_output_quarantine_slot(struct winfusion_ahb_slot *slot,
+                                 const char *reason, unsigned int event_mask,
+                                 int error)
+{
+    struct winfusion_output *output = slot->output;
+    bool disable_async = output->ahb_use_async;
+
+    winfusion_output_clear_consumer_fence(slot);
+    slot->state = WINFUSION_AHB_SLOT_QUARANTINED;
+    output->stat_consumer_fence_failures++;
+    output->ahb_use_async = false;
+
+    if (disable_async) {
+        weston_log("winfusion: consumer fence %s for slot %u "
+                   "(events %#x, errno %d); quarantining slot and "
+                   "disabling async host handoff\n",
+                   reason, slot->buffer_id, event_mask, error);
+    }
+    if (output->base.enabled)
+        weston_output_schedule_repaint(&output->base);
+}
+
 static bool
-winfusion_wait_fence_fd(int fd)
+winfusion_wait_fence_fd(int fd, short *revents, int *error)
 {
     struct pollfd pfd = {
             .fd = fd,
@@ -1161,7 +1231,10 @@ winfusion_wait_fence_fd(int fd)
         ret = poll(&pfd, 1, -1);
     } while (ret < 0 && errno == EINTR);
 
-    return ret > 0 && (pfd.revents & POLLIN);
+    *revents = pfd.revents;
+    *error = ret < 0 ? errno : 0;
+    return ret > 0 && (pfd.revents & POLLIN) &&
+           !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL));
 }
 
 static void
@@ -1230,22 +1303,14 @@ static int
 winfusion_output_consumer_fence_handler(int fd, uint32_t mask, void *data)
 {
     struct winfusion_ahb_slot *slot = data;
-    struct winfusion_output *output = slot->output;
 
     assert(fd == slot->consumer_fence_fd);
 
-    wl_event_source_remove(slot->consumer_fence_source);
-    slot->consumer_fence_source = NULL;
-    if (!(mask & WL_EVENT_READABLE) && !winfusion_wait_fence_fd(fd)) {
-        weston_log("winfusion: consumer fence failed; slot %u will not "
-                   "be reused\n", slot->buffer_id);
-        return 0;
-    }
-    slot->consumer_fence_fd = -1;
-    close(fd);
-    slot->state = WINFUSION_AHB_SLOT_FREE;
-    if (output->base.enabled)
-        weston_output_schedule_repaint(&output->base);
+    if ((mask & WL_EVENT_READABLE) &&
+        !(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)))
+        winfusion_output_finish_consumer_fence(slot);
+    else
+        winfusion_output_quarantine_slot(slot, "event failed", mask, 0);
 
     return 0;
 }
@@ -1295,8 +1360,11 @@ winfusion_release_output_buffer(const struct weston_backend *backend_base,
     struct winfusion_output *output = backend->output;
     struct winfusion_ahb_slot *slot;
     struct wl_event_loop *loop;
+    short revents;
+    int add_fd_error;
+    int error;
 
-    if (!output || !output->ahb_use_async)
+    if (!output)
         goto stale;
 
     slot = winfusion_output_find_ahb_slot(output, buffer_id, frame_id);
@@ -1304,35 +1372,29 @@ winfusion_release_output_buffer(const struct weston_backend *backend_base,
         goto stale;
 
     if (fence_fd < 0) {
-        slot->state = WINFUSION_AHB_SLOT_FREE;
-        if (output->base.enabled)
-            weston_output_schedule_repaint(&output->base);
+        winfusion_output_finish_consumer_fence(slot);
         return;
     }
 
     loop = wl_display_get_event_loop(output->base.compositor->wl_display);
     slot->consumer_fence_fd = fence_fd;
     slot->state = WINFUSION_AHB_SLOT_RELEASE_FENCE;
+    errno = 0;
     slot->consumer_fence_source = wl_event_loop_add_fd(
             loop, fence_fd, WL_EVENT_READABLE,
             winfusion_output_consumer_fence_handler, slot);
     if (slot->consumer_fence_source)
         return;
+    add_fd_error = errno;
 
     /* Without an event source the fence still owns consumer completion.
      * Wait here rather than making the slot reusable prematurely. */
-    {
-        if (winfusion_wait_fence_fd(fence_fd)) {
-            close(fence_fd);
-            slot->consumer_fence_fd = -1;
-            slot->state = WINFUSION_AHB_SLOT_FREE;
-            if (output->base.enabled)
-                weston_output_schedule_repaint(&output->base);
-        } else {
-            weston_log("winfusion: failed to wait for consumer fence; "
-                       "slot %u will not be reused\n", buffer_id);
-        }
-    }
+    if (winfusion_wait_fence_fd(fence_fd, &revents, &error))
+        winfusion_output_finish_consumer_fence(slot);
+    else
+        winfusion_output_quarantine_slot(slot, "wait failed",
+                                         (unsigned int) revents,
+                                         error ? error : add_fd_error);
     return;
 
 stale:
