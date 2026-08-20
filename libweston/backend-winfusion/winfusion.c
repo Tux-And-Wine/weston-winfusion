@@ -37,10 +37,10 @@
 #include <time.h>
 #include <unistd.h>
 #include <android/native_window.h>
-#include <GLES2/gl2.h>
 #include <libweston/backend-winfusion.h>
 #include <libweston/windowed-output-api.h>
 #include "linux-explicit-synchronization.h"
+#include "winfusion-ahb.h"
 #include "shared/helpers.h"
 #include "pixel-formats.h"
 #include "pixman-renderer.h"
@@ -89,8 +89,6 @@ struct winfusion_ahb_slot {
     uint32_t buffer_id;
     uint64_t frame_id;
     enum winfusion_ahb_slot_state state;
-    struct wl_event_source *producer_fence_source;
-    int producer_fence_fd;
     struct wl_event_source *consumer_fence_source;
     int consumer_fence_fd;
     struct timespec entry;
@@ -126,7 +124,6 @@ struct winfusion_output {
     struct winfusion_ahb_slot *ahb_slots;
     unsigned int ahb_slot_count;
     uint64_t ahb_next_frame_id;
-    bool ahb_use_async;
     /* A pool stall needs a paced retry on the next frame-timer tick. */
     bool repaint_retry;
 
@@ -200,7 +197,6 @@ static void winfusion_release_output_buffer(const struct weston_backend *,
 
 // common func
 static int finish_frame_handler(void *data);
-static int winfusion_output_producer_fence_handler(int, uint32_t, void *);
 static int winfusion_output_consumer_fence_handler(int, uint32_t, void *);
 static void config_init_to_defaults(struct weston_winfusion_backend_config *);
 static inline struct winfusion_head *
@@ -315,6 +311,11 @@ winfusion_backend_create(struct weston_compositor *compositor,
         if (linux_explicit_synchronization_setup(compositor) < 0)
             weston_log("Error: initializing explicit "
                        " synchronization support failed.\n");
+
+        /* The AHB zero-copy protocol only makes sense with the GL renderer:
+         * the buffer has to be sampled as an EGLImage. */
+        if (winfusion_ahb_setup(compositor) < 0)
+            weston_log("Error: initializing winfusion AHB buffers failed.\n");
     }
 
     if (winfusion_input_create(backend)) {
@@ -500,7 +501,6 @@ winfusion_output_ensure_ahb_pool(struct winfusion_output *output)
 
     for (unsigned int i = 0; i < count; i++) {
         output->ahb_slots[i].output = output;
-        output->ahb_slots[i].producer_fence_fd = -1;
         output->ahb_slots[i].consumer_fence_fd = -1;
         output->ahb_slots[i].state = WINFUSION_AHB_SLOT_FREE;
     }
@@ -535,19 +535,9 @@ winfusion_output_release_ahb_slots(struct winfusion_output *output)
 {
     unsigned int i;
 
-    output->ahb_use_async = false;
-
     for (i = 0; i < output->ahb_slot_count; i++) {
         struct winfusion_ahb_slot *slot = &output->ahb_slots[i];
 
-        if (slot->producer_fence_source) {
-            wl_event_source_remove(slot->producer_fence_source);
-            slot->producer_fence_source = NULL;
-        }
-        if (slot->producer_fence_fd >= 0) {
-            close(slot->producer_fence_fd);
-            slot->producer_fence_fd = -1;
-        }
         winfusion_output_clear_consumer_fence(slot);
         if (slot->render_buffer) {
             output->base.compositor->renderer->destroy_renderbuffer(
@@ -669,13 +659,18 @@ static int winfusion_output_enable_pixman(struct winfusion_output *output)
         slot->state = WINFUSION_AHB_SLOT_FREE;
     }
 
-    output->ahb_use_async = api &&
-            api->notify_output_repaint_buffer_native &&
-            api->release_output_buffer;
-    weston_log("Pixman output using %u-slot AHardwareBuffer present "
-               "(%s host release)\n",
-               output->ahb_slot_count,
-               output->ahb_use_async ? "async" : "legacy synchronous");
+    /* The one present path needs the host's native SurfaceControl handoff
+     * and its release callback. Without them there is nothing to present
+     * into, so fail the enable instead of pretending another path exists. */
+    if (!api->notify_output_repaint_buffer_native ||
+        !api->release_output_buffer) {
+        weston_log("winfusion: native AHB present unavailable; "
+                   "pixman cannot start\n");
+        goto err_slots;
+    }
+
+    weston_log("Pixman output using %u-slot AHardwareBuffer present\n",
+               output->ahb_slot_count);
 
     return 0;
 
@@ -925,22 +920,6 @@ static int winfusion_output_start_repaint_loop(struct weston_output *output_base
 }
 
 static void
-winfusion_output_notify_ahb(struct winfusion_output *output,
-                            AHardwareBuffer *buffer)
-{
-    struct weston_winfusion_backend_api *api =
-            get_winfusion_backend_api(output->base.compositor);
-
-    if (!buffer || !api)
-        return;
-
-    if (api->notify_output_repaint_buffer)
-        api->notify_output_repaint_buffer(api->handle, buffer);
-    else if (api->notify_output_repaint_pixman)
-        api->notify_output_repaint_pixman(api->handle, buffer);
-}
-
-static void
 winfusion_output_clear_consumer_fence(struct winfusion_ahb_slot *slot)
 {
     int fd = slot->consumer_fence_fd;
@@ -971,18 +950,14 @@ winfusion_output_quarantine_slot(struct winfusion_ahb_slot *slot,
                                  int error)
 {
     struct winfusion_output *output = slot->output;
-    bool disable_async = output->ahb_use_async;
 
     winfusion_output_clear_consumer_fence(slot);
     slot->state = WINFUSION_AHB_SLOT_QUARANTINED;
-    output->ahb_use_async = false;
 
-    if (disable_async) {
-        weston_log("winfusion: consumer fence %s for slot %u "
-                   "(events %#x, errno %d); quarantining slot and "
-                   "disabling async host handoff\n",
-                   reason, slot->buffer_id, event_mask, error);
-    }
+    weston_log("winfusion: consumer fence %s for slot %u "
+               "(events %#x, errno %d); quarantining slot\n",
+               reason, slot->buffer_id, event_mask, error);
+
     if (output->base.enabled)
         weston_output_schedule_repaint(&output->base);
 }
@@ -1012,37 +987,13 @@ winfusion_output_finish_slot(struct winfusion_ahb_slot *slot)
     struct winfusion_output *output = slot->output;
     struct weston_winfusion_backend_api *api =
             get_winfusion_backend_api(output->base.compositor);
-    bool accepted = false;
 
-    if (output->ahb_use_async && api &&
-        api->notify_output_repaint_buffer_native) {
-        slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
-        accepted = api->notify_output_repaint_buffer_native(
-                api->handle, slot->buffer, slot->buffer_id, slot->frame_id,
-                -1);
-        if (accepted) {
-            weston_output_arm_frame_timer(&output->base,
-                                          output->finish_frame_timer);
-            return;
-        }
-        slot->state = WINFUSION_AHB_SLOT_RENDERING;
-    }
-
-    if (output->ahb_use_async && api &&
-        api->notify_output_repaint_buffer_async) {
-        slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
-        accepted = api->notify_output_repaint_buffer_async(
-                api->handle, slot->buffer, slot->buffer_id, slot->frame_id);
-        if (!accepted)
-            slot->state = WINFUSION_AHB_SLOT_FREE;
-    } else {
-        winfusion_output_notify_ahb(output, slot->buffer);
-        slot->state = WINFUSION_AHB_SLOT_FREE;
-        accepted = true;
-    }
-
-    if (!accepted)
-        slot->state = WINFUSION_AHB_SLOT_FREE;
+    /* The one and only present path: hand the frame to the host's native
+     * SurfaceControl transaction. The host owns the buffer until it calls
+     * release_output_buffer() with the consumer's release fence. */
+    slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
+    api->notify_output_repaint_buffer_native(
+            api->handle, slot->buffer, slot->buffer_id, slot->frame_id, -1);
 
     /* Pace presentation at the configured refresh rate instead of finishing
      * the frame with WESTON_FINISH_FRAME_TEARING: tearing flags make the
@@ -1060,71 +1011,21 @@ winfusion_output_finish_slot_with_acquire_fence(
     struct winfusion_output *output = slot->output;
     struct weston_winfusion_backend_api *api =
             get_winfusion_backend_api(output->base.compositor);
-    struct wl_event_loop *loop;
-    bool accepted = false;
 
     if (acquire_fence_fd < 0) {
         winfusion_output_finish_slot(slot);
         return;
     }
 
-    if (output->ahb_use_async && api &&
-        api->notify_output_repaint_buffer_native) {
-        slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
-        accepted = api->notify_output_repaint_buffer_native(
-                api->handle, slot->buffer, slot->buffer_id, slot->frame_id,
-                acquire_fence_fd);
-        if (accepted) {
-            weston_output_arm_frame_timer(&output->base,
-                                          output->finish_frame_timer);
-            return;
-        }
-        slot->state = WINFUSION_AHB_SLOT_RENDERING;
-    }
+    /* Hand the acquire fence to the host along with the buffer. The host
+     * accepts responsibility for the frame; the slot stays in
+     * CONSUMER_BUSY until release_output_buffer() returns it. */
+    slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
+    api->notify_output_repaint_buffer_native(
+            api->handle, slot->buffer, slot->buffer_id, slot->frame_id,
+            acquire_fence_fd);
 
-    loop = wl_display_get_event_loop(output->base.compositor->wl_display);
-    slot->producer_fence_fd = acquire_fence_fd;
-    slot->producer_fence_source = wl_event_loop_add_fd(
-            loop, acquire_fence_fd, WL_EVENT_READABLE,
-            winfusion_output_producer_fence_handler, slot);
-    if (!slot->producer_fence_source) {
-        short revents;
-        int error;
-
-        if (!winfusion_wait_fence_fd(acquire_fence_fd, &revents, &error)) {
-            close(acquire_fence_fd);
-            slot->producer_fence_fd = -1;
-            slot->state = WINFUSION_AHB_SLOT_QUARANTINED;
-            weston_log("winfusion: producer fence wait failed for slot %u "
-                       "(events %#x, errno %d); quarantining slot\n",
-                       slot->buffer_id, (unsigned int) revents, error);
-            weston_output_arm_frame_timer(&output->base,
-                                          output->finish_frame_timer);
-            return;
-        }
-        close(acquire_fence_fd);
-        slot->producer_fence_fd = -1;
-        winfusion_output_finish_slot(slot);
-    }
-}
-
-static int
-winfusion_output_producer_fence_handler(int fd, uint32_t mask, void *data)
-{
-    struct winfusion_ahb_slot *slot = data;
-
-    assert(fd == slot->producer_fence_fd);
-
-    if (!(mask & WL_EVENT_READABLE))
-        glFinish();
-
-    wl_event_source_remove(slot->producer_fence_source);
-    slot->producer_fence_source = NULL;
-    slot->producer_fence_fd = -1;
-    close(fd);
-
-    winfusion_output_finish_slot(slot);
-    return 0;
+    weston_output_arm_frame_timer(&output->base, output->finish_frame_timer);
 }
 
 static int
