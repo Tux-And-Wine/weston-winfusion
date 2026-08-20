@@ -37,6 +37,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <GLES2/gl2.h>
+#include <android/native_window.h>
 #include <libweston/backend-winfusion.h>
 #include <libweston/windowed-output-api.h>
 #include "linux-explicit-synchronization.h"
@@ -130,6 +131,10 @@ struct winfusion_output {
     /* Direct present: GL renders straight into the Android ANativeWindow.
      * No AHardwareBuffer round-trip and no Java-side recomposition. */
     bool gl_use_window;
+    /* The Android Surface is gone (app backgrounded). Presenting is paused
+     * until a new window arrives; the output stays enabled and its renderer
+     * state is recreated in place on return. */
+    bool surface_absent;
 
     /* Rolling 1 Hz repaint statistics, see winfusion_output_account_frame(). */
     struct timespec stat_since;
@@ -167,6 +172,8 @@ static int winfusion_output_enable_gl_window(struct winfusion_output *);
 static int winfusion_output_disable(struct weston_output *);
 static void winfusion_output_disable_pixman(struct winfusion_output *);
 static void winfusion_output_disable_gl(struct winfusion_output *);
+static bool winfusion_output_set_window(const struct weston_backend *,
+                                        ANativeWindow *);
 static void winfusion_release_output_buffer(const struct weston_backend *,
                                             uint32_t, uint64_t, int);
 static int winfusion_output_set_size(struct weston_output *, int, int);
@@ -268,6 +275,8 @@ winfusion_backend_create(struct weston_compositor *compositor,
     backend->compositor = compositor;
     if (api)
         api->release_output_buffer = winfusion_release_output_buffer;
+    if (api)
+        api->set_window = winfusion_output_set_window;
     wl_list_insert(&compositor->backend_list, &backend->base.link);
 
     backend->base.supported_presentation_clocks =
@@ -361,6 +370,8 @@ winfusion_backend_create(struct weston_compositor *compositor,
 err_free:
     if (api)
         api->release_output_buffer = NULL;
+    if (api)
+        api->set_window = NULL;
     wl_list_remove(&backend->base.link);
     free(backend);
     return NULL;
@@ -387,6 +398,8 @@ static void winfusion_backend_destroy(struct weston_backend *backend_base)
     free(backend->formats);
     if (api)
         api->release_output_buffer = NULL;
+    if (api)
+        api->set_window = NULL;
     free(backend);
 }
 
@@ -494,6 +507,7 @@ static int winfusion_output_enable(struct weston_output *output_base)
      * a buffer handed to the host. */
     if (api)
         api->direct_present = false;
+    output->surface_absent = false;
 
     output->finish_frame_timer = wl_event_loop_add_timer(
             loop, finish_frame_handler, output);
@@ -936,6 +950,84 @@ static void winfusion_output_disable_gl(struct winfusion_output *output)
     renderer->gl->output_destroy(&output->base);
 }
 
+/*
+ * Swap the Android ANativeWindow without tearing down the Weston output.
+ *
+ * The AHB present paths (pixman, GL GPU-direct, GL readback) never render into
+ * the ANativeWindow; it is only a lifecycle token, so the output state, shell
+ * state and AHB slot pool are kept intact and only the window pointer is
+ * exchanged. The direct-present path binds an EGLSurface to the window, so its
+ * renderer output state has to be rebuilt against the new window.
+ *
+ * Ownership of `window` transfers to the backend on success; the caller must
+ * not release it afterwards. The previous window, if any, is released here.
+ */
+static bool
+winfusion_output_set_window(const struct weston_backend *backend_base,
+                            ANativeWindow *window)
+{
+    struct winfusion_backend *backend = to_winfusion_backend(backend_base);
+    struct winfusion_output *output = backend->output;
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(backend->compositor);
+    ANativeWindow *old_window;
+    const struct weston_renderer *renderer;
+    bool ret = true;
+
+    old_window = api->window;
+    if (old_window == window) {
+        if (window)
+            ANativeWindow_release(window);
+        return true;
+    }
+
+    api->window = window;
+
+    if (!output || !output->base.enabled)
+        goto release_old;
+
+    if (window == NULL) {
+        /* Surface went away: pause presenting but keep the output, shell and
+         * AHB slot pool alive. For the direct-present path the EGLSurface
+         * references the dead window, so drop its renderer state in place
+         * (keeping gl_use_window set as the mode) and stop the repaint loop
+         * until a new window arrives. */
+        if (output->gl_use_window) {
+            renderer = backend->compositor->renderer;
+            if (output->base.renderer_state)
+                renderer->gl->output_destroy(&output->base);
+            api->direct_present = false;
+        }
+        output->surface_absent = true;
+        goto release_old;
+    }
+
+    if (output->gl_use_window) {
+        /* Recreate the EGLSurface against the new window in place, without
+         * disabling the output (which would notify clients and shell of a
+         * hot-unplug). Clear the flag first so that, if the window path can
+         * no longer be set up and we fall back to AHB, gl_use_window does not
+         * stay stale. */
+        renderer = backend->compositor->renderer;
+        if (output->base.renderer_state)
+            renderer->gl->output_destroy(&output->base);
+        output->gl_use_window = false;
+        if (winfusion_output_enable_gl_window(output) != 0 &&
+            winfusion_output_enable_gl_ahb(output) != 0) {
+            output->surface_absent = true;
+            ret = false;
+            goto release_old;
+        }
+    }
+    output->surface_absent = false;
+
+release_old:
+    if (old_window)
+        ANativeWindow_release(old_window);
+
+    return ret;
+}
+
 static int
 winfusion_output_set_size(struct weston_output *output_base, int width, int height)
 {
@@ -997,6 +1089,12 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
     pixman = compositor->renderer->pixman;
 
     clock_gettime(CLOCK_MONOTONIC, &entry);
+
+    if (output->surface_absent) {
+        weston_output_arm_frame_timer(output_base,
+                                      output->finish_frame_timer);
+        return 0;
+    }
 
     for (int i = 0; i < AHB_SLOT_COUNT; i++) {
         if (output->ahb_slots[i].state == WINFUSION_AHB_SLOT_FREE) {
@@ -1492,6 +1590,12 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
 
     clock_gettime(CLOCK_MONOTONIC, &t_entry);
 
+    if (output->surface_absent) {
+        weston_output_arm_frame_timer(output_base,
+                                      output->finish_frame_timer);
+        return 0;
+    }
+
     if (output->gl_use_ahb && output->gl_use_gpu_direct) {
         for (int i = 0; i < AHB_SLOT_COUNT; i++) {
             if (output->ahb_slots[i].state ==
@@ -1797,7 +1901,7 @@ static int finish_frame_handler(void *data)
 {
     struct winfusion_output *output = data;
 
-    if (output->gl_use_window &&
+    if (output->gl_use_window && !output->surface_absent &&
         !output->base.compositor->renderer->gl->output_swap_interval_zero(
                 &output->base)) {
         struct timespec now;

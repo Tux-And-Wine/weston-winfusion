@@ -66,6 +66,20 @@ struct weston_winfusion_backend_api {
      */
     bool direct_present;
 
+    /**
+     * Swap the Android ANativeWindow backing the output without tearing down
+     * the Weston output itself. This keeps the renderer, the desktop shell
+     * state and the AHB slot pool alive across Android Surface recreation
+     * (app background/foreground). For the direct-present path the EGL
+     * surface is recreated in place because it references the window; for the
+     * AHB paths the window is only a lifecycle token and is simply swapped.
+     *
+     * Ownership of `window` transfers to the backend; a NULL window releases
+     * the current one without replacing it. Returns false on failure.
+     */
+    bool (*set_window)(const struct weston_backend *backend_base,
+                       ANativeWindow *window);
+
     // impl on winfusion side
     bool (*update_xkb_rules) (const void* handle, const char **rule, const char **model,
                               const char** layout);
