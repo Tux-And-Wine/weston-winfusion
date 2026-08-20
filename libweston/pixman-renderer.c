@@ -1073,7 +1073,7 @@ pixman_renderbuffer_fini(struct pixman_renderbuffer *renderbuffer)
 #ifdef __WINFUSION__
 	if (renderbuffer->ahb_locked)
 		pixman_renderer_unlock_ahardwarebuffer(
-			(weston_renderbuffer_t) renderbuffer);
+			(weston_renderbuffer_t) renderbuffer, NULL);
 #endif
 	pixman_image_unref(renderbuffer->image);
 
