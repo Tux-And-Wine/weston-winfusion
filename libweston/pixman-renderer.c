@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <unistd.h>
 
 #include "pixman-renderer.h"
 #include "color.h"
@@ -661,24 +662,35 @@ pixman_renderer_lock_ahardwarebuffer(struct weston_output *output,
 }
 
 static bool
-pixman_renderer_unlock_ahardwarebuffer(weston_renderbuffer_t renderbuffer)
+pixman_renderer_unlock_ahardwarebuffer(weston_renderbuffer_t renderbuffer,
+					       int *release_fence_fd)
 {
 	struct pixman_renderbuffer *rb =
 		(struct pixman_renderbuffer *) renderbuffer;
+	int fence_fd = -1;
 	int ret;
+
+	if (release_fence_fd)
+		*release_fence_fd = -1;
 
 	if (!rb->ahb)
 		return true;
 	if (!rb->ahb_locked)
 		return false;
 
-	ret = AHardwareBuffer_unlock(rb->ahb, NULL);
+	ret = AHardwareBuffer_unlock(rb->ahb, &fence_fd);
 	if (ret) {
+		if (fence_fd >= 0)
+			close(fence_fd);
 		weston_log("Failed to unlock AHardwareBuffer: %d\n", ret);
 		return false;
 	}
 
 	rb->ahb_locked = false;
+	if (release_fence_fd)
+		*release_fence_fd = fence_fd;
+	else if (fence_fd >= 0)
+		close(fence_fd);
 	return rb->image != NULL;
 }
 

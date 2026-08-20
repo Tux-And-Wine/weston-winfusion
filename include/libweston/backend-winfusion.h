@@ -122,6 +122,17 @@ struct weston_winfusion_backend_api {
                                                uint64_t frame_id);
 
     /**
+     * Present an AHardwareBuffer through a native host layer. Returning true
+     * transfers ownership of acquire_fence_fd to the host. Returning false
+     * leaves the fd owned by Weston for its producer-fence fallback.
+     */
+    bool (*notify_output_repaint_buffer_native)(const void* handle,
+                                                AHardwareBuffer* buffer,
+                                                uint32_t buffer_id,
+                                                uint64_t frame_id,
+                                                int acquire_fence_fd);
+
+    /**
      * Return an asynchronously presented buffer to the backend. This must be
      * called on the compositor thread. Ownership of a non-negative fence_fd
      * transfers to the backend, including for stale or duplicate releases.

@@ -202,6 +202,8 @@ static struct winfusion_ahb_slot *
 winfusion_output_find_ahb_slot(struct winfusion_output *, uint32_t, uint64_t);
 static void winfusion_output_release_ahb_slots(struct winfusion_output *);
 static void winfusion_output_finish_slot(struct winfusion_ahb_slot *);
+static void winfusion_output_finish_slot_with_acquire_fence(
+        struct winfusion_ahb_slot *, int);
 static uint32_t winfusion_output_count_quarantined_slots(
         struct winfusion_output *);
 static void winfusion_output_clear_consumer_fence(struct winfusion_ahb_slot *);
@@ -584,7 +586,8 @@ static int winfusion_output_enable_pixman(struct winfusion_output *output)
     }
 
     output->ahb_use_async = api &&
-            api->notify_output_repaint_buffer_async &&
+            (api->notify_output_repaint_buffer_native ||
+             api->notify_output_repaint_buffer_async) &&
             api->release_output_buffer;
     weston_log("Pixman output using three-slot AHardwareBuffer present "
                "(%s host release)\n",
@@ -738,7 +741,8 @@ static int winfusion_output_enable_gl_ahb(struct winfusion_output *output)
         output->gl_use_ahb = true;
         output->gl_use_gpu_direct = true;
         output->ahb_use_async = api &&
-                api->notify_output_repaint_buffer_async &&
+                (api->notify_output_repaint_buffer_native ||
+                 api->notify_output_repaint_buffer_async) &&
                 api->release_output_buffer;
         weston_log("GL output using GPU-direct AHardwareBuffer present "
                    "(%s host release)\n",
@@ -987,6 +991,7 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
     struct timespec entry;
     pixman_region32_t damage;
     bool ready;
+    int producer_fence_fd = -1;
 
     compositor = output->base.compositor;
     pixman = compositor->renderer->pixman;
@@ -1023,8 +1028,11 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
 
     pixman_region32_fini(&damage);
 
-    ready = pixman->renderbuffer_release_image(slot->render_buffer);
+    ready = pixman->renderbuffer_release_image(slot->render_buffer,
+                                               &producer_fence_fd);
     if (!slot->buffer || !ready) {
+        if (producer_fence_fd >= 0)
+            close(producer_fence_fd);
         slot->state = WINFUSION_AHB_SLOT_FREE;
         output_base->full_repaint_needed = true;
         output->pixman_repaint_retry = true;
@@ -1033,7 +1041,7 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
         return 0;
     }
 
-    winfusion_output_finish_slot(slot);
+    winfusion_output_finish_slot_with_acquire_fence(slot, producer_fence_fd);
 
     return 0;
 }
@@ -1248,6 +1256,22 @@ winfusion_output_finish_slot(struct winfusion_ahb_slot *slot)
 
     clock_gettime(CLOCK_MONOTONIC, &rendered);
     if (output->ahb_use_async && api &&
+        api->notify_output_repaint_buffer_native) {
+        slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
+        accepted = api->notify_output_repaint_buffer_native(
+                api->handle, slot->buffer, slot->buffer_id, slot->frame_id,
+                -1);
+        if (accepted) {
+            clock_gettime(CLOCK_MONOTONIC, &presented);
+            winfusion_output_account_frame(output, &slot->entry, &rendered,
+                                           &presented);
+            weston_output_arm_frame_timer(&output->base,
+                                          output->finish_frame_timer);
+            return;
+        }
+        slot->state = WINFUSION_AHB_SLOT_RENDERING;
+    }
+    if (output->ahb_use_async && api &&
         api->notify_output_repaint_buffer_async) {
         slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
         accepted = api->notify_output_repaint_buffer_async(
@@ -1278,6 +1302,67 @@ winfusion_output_finish_slot(struct winfusion_ahb_slot *slot)
      * bypasses the output refresh. finish_frame_handler() reports this frame
      * through weston_output_finish_frame_from_timer(). */
     weston_output_arm_frame_timer(&output->base, output->finish_frame_timer);
+}
+
+static void
+winfusion_output_finish_slot_with_acquire_fence(
+        struct winfusion_ahb_slot *slot, int acquire_fence_fd)
+{
+    struct winfusion_output *output = slot->output;
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(output->base.compositor);
+    struct wl_event_loop *loop;
+    bool accepted = false;
+
+    if (acquire_fence_fd < 0) {
+        winfusion_output_finish_slot(slot);
+        return;
+    }
+
+    if (output->ahb_use_async && api &&
+        api->notify_output_repaint_buffer_native) {
+        struct timespec rendered, presented;
+
+        clock_gettime(CLOCK_MONOTONIC, &rendered);
+        slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
+        accepted = api->notify_output_repaint_buffer_native(
+                api->handle, slot->buffer, slot->buffer_id, slot->frame_id,
+                acquire_fence_fd);
+        if (accepted) {
+            clock_gettime(CLOCK_MONOTONIC, &presented);
+            winfusion_output_account_frame(output, &slot->entry, &rendered,
+                                           &presented);
+            weston_output_arm_frame_timer(&output->base,
+                                          output->finish_frame_timer);
+            return;
+        }
+        slot->state = WINFUSION_AHB_SLOT_RENDERING;
+    }
+
+    loop = wl_display_get_event_loop(output->base.compositor->wl_display);
+    slot->producer_fence_fd = acquire_fence_fd;
+    slot->producer_fence_source = wl_event_loop_add_fd(
+            loop, acquire_fence_fd, WL_EVENT_READABLE,
+            winfusion_output_producer_fence_handler, slot);
+    if (!slot->producer_fence_source) {
+        short revents;
+        int error;
+
+        if (!winfusion_wait_fence_fd(acquire_fence_fd, &revents, &error)) {
+            close(acquire_fence_fd);
+            slot->producer_fence_fd = -1;
+            slot->state = WINFUSION_AHB_SLOT_QUARANTINED;
+            weston_log("winfusion: producer fence wait failed for slot %u "
+                       "(events %#x, errno %d); quarantining slot\n",
+                       slot->buffer_id, (unsigned int) revents, error);
+            weston_output_arm_frame_timer(&output->base,
+                                          output->finish_frame_timer);
+            return;
+        }
+        close(acquire_fence_fd);
+        slot->producer_fence_fd = -1;
+        winfusion_output_finish_slot(slot);
+    }
 }
 
 static int
@@ -1321,7 +1406,6 @@ winfusion_output_schedule_gl_fence(struct winfusion_output *output,
 {
     const struct weston_renderer *renderer =
             output->base.compositor->renderer;
-    struct wl_event_loop *loop;
     int fd;
 
     assert(!slot->producer_fence_source);
@@ -1337,17 +1421,7 @@ winfusion_output_schedule_gl_fence(struct winfusion_output *output,
     if (fd < 0)
         return false;
 
-    loop = wl_display_get_event_loop(output->base.compositor->wl_display);
-    slot->producer_fence_fd = fd;
-    slot->producer_fence_source = wl_event_loop_add_fd(
-            loop, fd, WL_EVENT_READABLE,
-            winfusion_output_producer_fence_handler, slot);
-    if (!slot->producer_fence_source) {
-        close(fd);
-        slot->producer_fence_fd = -1;
-        return false;
-    }
-
+    winfusion_output_finish_slot_with_acquire_fence(slot, fd);
     return true;
 }
 
