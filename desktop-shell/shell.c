@@ -143,6 +143,11 @@ desktop_shell_destroy_surface(struct shell_surface *shsurf)
 {
 	struct shell_surface *shsurf_child, *tmp;
 
+	if (shsurf->desktop_surface) {
+		weston_desktop_surface_set_user_data(shsurf->desktop_surface, NULL);
+		shsurf->desktop_surface = NULL;
+	}
+
 	if (shsurf->fullscreen.black_view)
 		weston_shell_utils_curtain_destroy(shsurf->fullscreen.black_view);
 
@@ -4604,7 +4609,7 @@ setup_output_destroy_handler(struct weston_compositor *ec,
 static void
 desktop_shell_destroy_layer(struct weston_layer *layer)
 {
-	struct weston_view *view;
+	struct weston_view *view, *next;
 	bool removed;
 
 	do {
@@ -4614,15 +4619,11 @@ desktop_shell_destroy_layer(struct weston_layer *layer)
 		 * additional black_view created and added to its layer_link
 		 * fullscreen view. See shell_ensure_fullscreen_black_view()
 		 *
-		 * Note that we do not choose to destroy all other potential
-		 * views we find in the layer, but instead we explicitly verify
-		 * if the view in question was explicitly created by
-		 * desktop-shell, rather than libweston-desktop (in
-		 * desktop_surface_added()).
+		 * Do not destroy every view found in the layer. Only the primary
+		 * view tracked by shell_surface belongs to this teardown path.
 		 *
-		 * This is particularly important because libweston-desktop
-		 * could create additional views, which are managed implicitly,
-		 * but which are still being added to the layer list.
+		 * libweston-desktop may create additional views, which are
+		 * managed implicitly but are still added to the layer list.
 		 *
 		 * We avoid using wl_list_for_each_safe() as it can't handle
 		 * removal of the next item in the list, so with this approach
@@ -4632,7 +4633,7 @@ desktop_shell_destroy_layer(struct weston_layer *layer)
 		wl_list_for_each(view, &layer->view_list.link, layer_link.link) {
 			struct shell_surface *shsurf =
 				get_shell_surface(view->surface);
-			if (shsurf) {
+			if (shsurf && view == shsurf->view) {
 				desktop_shell_destroy_surface(shsurf);
 				removed = true;
 				break;
@@ -4640,6 +4641,13 @@ desktop_shell_destroy_layer(struct weston_layer *layer)
 		}
 
 	} while (removed);
+
+	/* The remaining views are not handled by the shell-surface teardown above.
+	 * Detach them without taking over their lifetime before finalizing this
+	 * layer. */
+	wl_list_for_each_safe(view, next, &layer->view_list.link,
+			      layer_link.link)
+		weston_view_move_to_layer(view, NULL);
 
 	weston_layer_fini(layer);
 }
