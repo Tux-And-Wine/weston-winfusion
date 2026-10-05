@@ -12,6 +12,7 @@ install_data(
 		'weston-direct-display.xml',
 		'weston-output-capture.xml',
 		'winfusion-buffer-v1.xml',
+		'winfusion-desktop-v1.xml',
 	],
 	install_dir: join_paths(dir_data, dir_protocol_libweston)
 )
@@ -47,6 +48,7 @@ generated_protocols = [
 	[ 'weston-touch-calibration', 'internal' ],
 	[ 'weston-direct-display', 'internal' ],
 	[ 'winfusion-buffer-v1', 'internal' ],
+	[ 'winfusion-desktop-v1', 'internal' ],
 	[ 'xdg-output', 'unstable', 'v1' ],
 	[ 'xdg-shell', 'unstable', 'v6' ],
 	[ 'xdg-shell', 'stable' ],
