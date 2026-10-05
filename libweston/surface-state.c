@@ -616,6 +616,33 @@ weston_surface_schedule_repaint(struct weston_surface *surface,
 		if (visible_mask & (1u << output->id))
 			weston_output_schedule_repaint(output);
 	}
+
+	/* winfusion: a surface that no output owns is a surface in no paint node
+	 * list at all, and the only thing that ever answers its frame callbacks and
+	 * its presentation feedback is the orphan sweep inside
+	 * weston_output_repaint(). That sweep only runs during a repaint, and this
+	 * surface cannot cause one through damage -- it is in no list to be damaged
+	 * from. A client blocked on either answer (vkWaitForPresentKHR, or
+	 * eglSwapBuffers with a swap interval) never commits again, so this commit
+	 * is the last chance to ask for the repaint that would answer it. Without
+	 * this the desktop keeps working and the game stays frozen on its last
+	 * frame: that is both the DXVK "logo flashes, then dead" report and the
+	 * wined3d black window, which differ only in whether the client waits for
+	 * an answer before drawing again.
+	 *
+	 * The condition is deliberately "no output at all", not "not visible": an
+	 * occluded surface still has an output, and asking for a repaint on every
+	 * commit of a covered window is the repaint storm this file already warns
+	 * about elsewhere. */
+	if (!surface->output &&
+	    (!wl_list_empty(&surface->frame_callback_list) ||
+	     !wl_list_empty(&surface->feedback_list)))
+	{
+		wl_list_for_each(output, &surface->compositor->output_list, link) {
+			weston_output_schedule_repaint(output);
+			break;
+		}
+	}
 }
 
 static void
@@ -872,8 +899,22 @@ weston_surface_commit(struct weston_surface *surface)
 		weston_surface_state_merge_from(&sub->cached,
 						state,
 						surface);
-		if (sub->effectively_synchronized)
+		if (sub->effectively_synchronized) {
+			/* winfusion: a synchronized sub-surface parks the
+			 * commit -- and any presentation feedback inside it
+			 * -- in sub->cached until its parent surface
+			 * commits. If the parent never commits again, the
+			 * client's present request is never seen by a
+			 * repaint, and nothing in libweston ever reports
+			 * it. */
+			weston_log_paced(&comp->commit_deferred_pacer, 10, 1000,
+					 "commit deferred: surface %p reason=esync "
+					 "sub=%d sync=%d esync=%d\n",
+					 surface, sub != NULL,
+					 sub->synchronized,
+					 sub->effectively_synchronized);
 			return;
+		}
 
 		state = &sub->cached;
 	}
@@ -888,6 +929,41 @@ weston_surface_commit(struct weston_surface *surface)
 	 */
 	tq = weston_surface_find_parent_transaction_queue(comp, surface);
 	if (tq || !weston_surface_state_ready(surface, state)) {
+		/* winfusion: name the reason this commit is being held.
+		 * "fifo" and "timing" are library conditions that are
+		 * supposed to clear within a repaint or two; "tq" means an
+		 * earlier transaction for this same surface is still
+		 * parked, so this commit is queued behind it. Whichever it
+		 * is, the client is blocked in vkWaitForPresentKHR until
+		 * it clears -- and until now there was no way to tell
+		 * which one it was.
+		 *
+		 * fifo_ready is evaluated first and timing_ready only when
+		 * fifo is ready, mirroring the short-circuit inside
+		 * weston_surface_state_ready() so that this probe cannot
+		 * change behaviour. */
+		bool fifo_ready = weston_fifo_surface_state_ready(surface, state);
+		bool timing_ready = fifo_ready &&
+			weston_commit_timing_surface_state_ready(surface, state);
+
+		weston_log_paced(&comp->commit_deferred_pacer, 10, 1000,
+				 "commit deferred: surface %p reason=%s "
+				 "tq=%d fifo_ready=%d timing_ready=%d "
+				 "fifo_wait=%d fifo_barrier=%d "
+				 "tgt_valid=%d tgt_sat=%d tgt=%lld.%09ld "
+				 "surfout=%p sub=%d esync=%d\n",
+				 surface,
+				 tq ? "tq" : (fifo_ready ? "timing" : "fifo"),
+				 tq != NULL, fifo_ready, timing_ready,
+				 state->fifo_wait, surface->fifo_barrier,
+				 state->update_time.valid,
+				 state->update_time.satisfied,
+				 (long long)state->update_time.time.tv_sec,
+				 state->update_time.time.tv_nsec,
+				 surface->output,
+				 sub != NULL,
+				 sub ? sub->effectively_synchronized : 0);
+
 		weston_surface_create_transaction(comp, surface, state);
 		return;
 	}
