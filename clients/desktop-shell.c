@@ -1249,6 +1249,29 @@ background_create(struct desktop *desktop, struct output *output)
 	weston_config_section_get_color(s, "background-color",
 					&background->color, 0x00000000);
 
+	/* What shows where the desktop does not reach.
+	 *
+	 * The desktop is a piece of geometry of the client's own choosing: a
+	 * fullscreen application that asks for a smaller mode makes the whole
+	 * desktop that size, and the compositor enlarges it and centres it on
+	 * the output. The output is then wider than the desktop, and what fills
+	 * the difference is this surface. It has to be black: the black bands
+	 * either side of a mode a display is not natively sized for are what
+	 * any other display does with such a mode, and a colour or a wallpaper
+	 * showing through there reads as the desktop having come loose from the
+	 * screen rather than as the screen having changed mode.
+	 *
+	 * A configured colour still wins, so this is only the default. The
+	 * client's own background is drawn at the bottom of the background
+	 * layer, below the client's placed desktop, so it is never in the way
+	 * of one -- it is only ever visible around one.
+	 */
+	if (background->color == 0) {
+		background->color = 0xFF000000;
+		free(background->image);
+		background->image = NULL;
+	}
+
 	/* Backgrounds must be fully opaque. */
 	if (background->color != 0)
 		background->color |= 0xFF000000;

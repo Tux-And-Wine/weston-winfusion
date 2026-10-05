@@ -35,7 +35,13 @@
 #include "window.h"
 #include "weston-desktop-shell-client-protocol.h"
 
-#define BACKGROUND_COLOR 0xFF3A6EA5
+/* The shell's own background surface. It is never what the user is meant to
+ * see: Wine paints the real desktop (wallpaper and shortcut icons), and the
+ * compositor puts this surface behind it. It is only visible for the moment
+ * before Wine's desktop window has content, so it is black rather than a
+ * colour -- a colour would read as "the desktop wallpaper loaded" and be
+ * wrong, while black reads as "nothing there yet", which is what is true. */
+#define BACKGROUND_COLOR 0xFF000000
 
 struct desktop {
     struct display *display;
@@ -143,7 +149,7 @@ background_draw(struct widget *widget, void *data)
     cr = widget_cairo_create(background->widget);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     if (background->color == 0)
-        cairo_set_source_rgba(cr, 0.0, 0.0, 0.2, 1.0);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 1.0);
     else
         set_hex_color(cr, background->color);
     cairo_paint(cr);
