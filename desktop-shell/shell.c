@@ -37,6 +37,7 @@
 #include <sys/types.h>
 
 #include "shell.h"
+#include "winfusion-desktop.h"
 #include "frontend/weston.h"
 #include "weston-desktop-shell-server-protocol.h"
 #include <libweston/config-parser.h>
@@ -1462,6 +1463,32 @@ shell_surface_activate(struct shell_surface *shsurf)
 		sync_surface_activated_state(shsurf);
 }
 
+/* Fallback from the first attempt at a Wine virtual desktop, kept until the
+ * client-side placement is confirmed on a device. As it stands it never
+ * matches anything: Wine does not title any window "Wine Desktop Icons" (the
+ * desktop window is "<name> - Wine Desktop", and the shortcut grid is painted
+ * by that same window rather than by one of its own), so every Wine window
+ * already goes through the paths below it. Once winewayland.drv states its
+ * own placement through winfusion_desktop_v1, this helper and the checks that
+ * call it can all be deleted. */
+static bool
+is_wine_desktop_window(struct weston_view *view)
+{
+	struct shell_surface *shsurf;
+	const char *app_id;
+	const char *title;
+
+	shsurf = get_shell_surface(view->surface);
+	if (!shsurf)
+		return false;
+
+	app_id = weston_desktop_surface_get_app_id(shsurf->desktop_surface);
+	title = weston_desktop_surface_get_title(shsurf->desktop_surface);
+
+	return app_id && !strcmp(app_id, "explorer.exe") &&
+	       title && !strcmp(title, "Wine Desktop Icons");
+}
+
 /* The surface will be inserted into the list immediately after the link
  * returned by this function (i.e. will be stacked immediately above the
  * returned link). */
@@ -1469,6 +1496,21 @@ static struct weston_layer_entry *
 shell_surface_calculate_layer_link (struct shell_surface *shsurf)
 {
 	struct workspace *ws;
+	int client_layer;
+
+	/* A client that states its own placement decides its own layer too,
+	 * through the winfusion_desktop_v1 protocol. */
+	client_layer = winfusion_desktop_layer(shsurf->view->surface);
+
+	if (client_layer >= 0)
+		return winfusion_desktop_layer_entry(shsurf->shell, client_layer);
+
+	/* Keep the Wine desktop window on the background layer, behind all
+	 * application windows and the taskbar. This check must precede the
+	 * fullscreen branch because Wine may infer fullscreen from the window
+	 * geometry before the compositor rejects that request. */
+	if (is_wine_desktop_window(shsurf->view))
+		return &shsurf->shell->background_layer.view_list;
 
 	if (weston_desktop_surface_get_fullscreen(shsurf->desktop_surface) &&
 	    !shsurf->state.lowered) {
@@ -1500,6 +1542,19 @@ shell_surface_update_layer(struct shell_surface *shsurf)
 
 	new_layer_link = shell_surface_calculate_layer_link(shsurf);
 	assert(new_layer_link);
+
+	/* Moving the view puts it at the head of its layer, i.e. on top of
+	 * everything else in that layer. That is the right thing to do for a
+	 * surface whose placement is the compositor's own business, but a
+	 * surface whose placement the client states is already where the client
+	 * put it, and this is called on every commit and on every activation.
+	 * Restacking it here would replace the order the client asked for with
+	 * one of our own, so only make sure it is in the layer it picked. */
+	if (winfusion_desktop_role(shsurf->view->surface) >= 0 &&
+	    shsurf->view->layer_link.layer == new_layer_link->layer) {
+		shell_surface_update_child_surface_layers(shsurf);
+		return;
+	}
 
 	weston_view_move_to_layer(shsurf->view, new_layer_link);
 	shell_surface_update_child_surface_layers(shsurf);
@@ -2101,6 +2156,10 @@ map(struct desktop_shell *shell, struct shell_surface *shsurf)
 	/* Surface stacking order, see also activate(). */
 	shell_surface_update_layer(shsurf);
 
+	/* Apply anything the client stated about this surface before it had a
+	 * view, now that it has one and is mapped. */
+	winfusion_desktop_reapply(surface);
+
 	if (shsurf->state.maximized) {
 		struct weston_output *w_output = NULL;
 
@@ -2111,7 +2170,11 @@ map(struct desktop_shell *shell, struct shell_surface *shsurf)
 		weston_view_set_output(shsurf->view, w_output);
 	}
 
-	if (!shell->locked) {
+	/* The Wine desktop window must not take activation: it is pinned to
+	 * the background layer and must never be raised above the taskbar or
+	 * application windows by being activated. */
+	if (!shell->locked && winfusion_desktop_may_activate(surface) &&
+	    !is_wine_desktop_window(shsurf->view)) {
 		wl_list_for_each(seat, &compositor->seat_list, link)
 			activate(shell, shsurf->view, seat,
 				 WESTON_ACTIVATE_FLAG_CONFIGURE |
@@ -2182,8 +2245,37 @@ desktop_surface_committed(struct weston_desktop_surface *desktop_surface,
 	    shsurf->last_width == surface->width &&
 	    shsurf->last_height == surface->height &&
 	    was_fullscreen == shsurf->state.fullscreen &&
-	    was_maximized == shsurf->state.maximized)
-	    return;
+	    was_maximized == shsurf->state.maximized) {
+		/* Nothing about the compositor's own policy changed, so there is
+		 * nothing to do here -- except for a surface whose placement the
+		 * client states. Such a surface is typically a whole desktop
+		 * whose size never changes, so it takes this branch on every
+		 * commit after the first, and returning here would leave a
+		 * commit that did carry a new buffer without a repaint.
+		 *
+		 * That is not merely a missed frame: a client that draws into a
+		 * queue of buffers recycles them through wl_buffer.release, and
+		 * the compositor only sends that release when it paints a frame
+		 * that references a newer buffer (weston_buffer_reference()).
+		 * With no repaint, no release, and the client blocks forever in
+		 * its own queue waiting for one -- it stops drawing altogether
+		 * and the desktop stays as it was until some unrelated event
+		 * happens to force a repaint. That is exactly the "the desktop
+		 * only appears when something else is opened" report.
+		 *
+		 * So a client-placed surface is not short-circuited: its
+		 * placement is restated and the view is marked dirty, which
+		 * schedules the repaint that releases the older buffer. */
+		if (winfusion_desktop_role(surface) >= 0) {
+			shsurf->last_width = surface->width;
+			shsurf->last_height = surface->height;
+			winfusion_desktop_reapply_placement(surface);
+			weston_view_geometry_dirty(shsurf->view);
+			weston_view_update_transform(shsurf->view);
+		}
+
+		return;
+	}
 
 	if (was_fullscreen)
 		unset_fullscreen(shsurf);
@@ -2237,6 +2329,18 @@ desktop_surface_committed(struct weston_desktop_surface *desktop_surface,
 		pos = weston_view_get_pos_offset_global(view);
 		weston_view_set_position_with_offset(shsurf->view, pos, offset);
 	}
+
+	/* Layer membership may depend on the surface size (Wine desktop
+	 * window recognition), re-evaluate it on every committed size. */
+	shell_surface_update_layer(shsurf);
+
+	/* Each of the steps above is compositor policy, and most of them can
+	 * move the view. For a surface whose placement the client states, none
+	 * of them has the last word: the client is the window manager of the
+	 * desktop those surfaces belong to, and it is the one that says where
+	 * its windows are. So what it stated last is applied again here, once,
+	 * on the way out. */
+	winfusion_desktop_reapply_placement(surface);
 
 	shsurf->last_width = surface->width;
 	shsurf->last_height = surface->height;
@@ -2407,6 +2511,16 @@ desktop_surface_fullscreen_requested(struct weston_desktop_surface *desktop_surf
 	struct shell_surface *shsurf =
 		weston_desktop_surface_get_user_data(desktop_surface);
 
+	/* A surface that places itself is never fullscreen: its geometry is
+	 * fixed by the client, and the layer it picked has to win over the
+	 * fullscreen layer. */
+	if (!winfusion_desktop_may_fullscreen(
+			weston_desktop_surface_get_surface(desktop_surface)) ||
+	    is_wine_desktop_window(shsurf->view)) {
+		set_fullscreen(shsurf, false, NULL);
+		return;
+	}
+
 	set_fullscreen(shsurf, fullscreen, output);
 }
 
@@ -2419,6 +2533,19 @@ set_maximized(struct shell_surface *shsurf, bool maximized)
 
 	if (weston_desktop_surface_get_fullscreen(desktop_surface))
 		return;
+
+	/* A surface that places itself is never maximized: the client is the
+	 * window manager of the desktop those surfaces belong to, and its own
+	 * maximize is a geometry it states through winfusion_desktop_v1. Having
+	 * the compositor maximize it as well would leave the same window with
+	 * two window managers that disagree about where it goes. A request to
+	 * maximize such a surface is not even answered with a size, so a window
+	 * the client already maximized keeps both its geometry and its state. */
+	if (maximized && !winfusion_desktop_may_maximize(surface)) {
+		if (!weston_desktop_surface_get_maximized(desktop_surface))
+			return;
+		maximized = false;
+	}
 
 	if (maximized) {
 		struct weston_output *output;
@@ -2453,6 +2580,14 @@ desktop_surface_minimized_requested(struct weston_desktop_surface *desktop_surfa
 {
 	struct weston_surface *surface =
 		weston_desktop_surface_get_surface(desktop_surface);
+
+	/* A surface that places itself is hidden by its own client, which is
+	 * the window manager of the desktop it placed. Taking it off screen
+	 * here would hide it behind the client's back: the client would keep
+	 * drawing into a surface nobody sees, and activating its taskbar entry
+	 * afterwards would have nothing to bring back. */
+	if (!winfusion_desktop_may_minimize(surface))
+		return;
 
 	 /* apply compositor's own minimization logic (hide) */
 	set_minimized(surface);
@@ -2633,8 +2768,28 @@ background_committed(struct weston_surface *es,
 	assert(sh_output->background_view);
 	weston_view_set_position(sh_output->background_view,
 				 sh_output->output->pos);
+
+	/* Where the shell's own background surface goes in its layer.
+	 *
+	 * This function is the background surface's commit handler, and it runs
+	 * on every commit of that surface rather than only the first one. The
+	 * background always used to be moved to the head of the background
+	 * layer, i.e. above everything else in it. That is wrong once a client
+	 * has placed its own desktop window in the same layer (Wine does,
+	 * through winfusion_desktop_v1): the wallpaper and the shortcut icons
+	 * would be pushed behind this surface again on every background commit,
+	 * and only come back when something else happened to force a repaint.
+	 * winfusion_desktop_layer_background_entry() answers where it belongs:
+	 * the head of the layer normally, and below a placed desktop once there
+	 * is one. The background keeps its own view either way, so it still ends
+	 * the startup fade. */
+	winfusion_desktop_log_background_layer(shell, "bg-commit");
+
 	weston_view_move_to_layer(sh_output->background_view,
-				  &shell->background_layer.view_list);
+		winfusion_desktop_layer_background_entry(shell));
+
+	winfusion_desktop_log_background_layer(shell, "bg-commit-done");
+
 	weston_output_set_ready(sh_output->output);
 }
 
@@ -3409,6 +3564,17 @@ lower_fullscreen_layer(struct desktop_shell *shell,
 		if (!shsurf)
 			continue;
 
+		/* A surface whose placement the client states is not the shell's to
+		 * lower. It is in this layer because the client said the window
+		 * covers the desktop -- the client is the window manager of the
+		 * desktop it placed, and it states the layer again as soon as that
+		 * stops being true. Lowering it here instead would put the panels
+		 * back over a window the client still has covering them, with
+		 * nothing in the client's own state that would ever raise it again.
+		 */
+		if (winfusion_desktop_role(view->surface) >= 0)
+			continue;
+
 		/* Only lower surfaces which have lowering_output as their fullscreen
 		 * output, unless a NULL output asks for lowering on all outputs.
 		 */
@@ -3435,6 +3601,16 @@ static struct shell_surface *get_last_child(struct shell_surface *shsurf)
 	}
 
 	return NULL;
+}
+
+/*
+ * The label of the surface a keyboard focus is on, for the focus log in
+ * activate() below.
+ */
+static const char *
+focus_label(struct weston_surface *surface)
+{
+	return surface && surface->label ? surface->label : "(none)";
 }
 
 void
@@ -3465,7 +3641,24 @@ activate(struct desktop_shell *shell, struct weston_view *view,
 	if (shsurf->output)
 		lower_fullscreen_layer(shell, shsurf->output);
 
-	weston_view_activate_input(view, seat, flags);
+	/* Every change of the keyboard focus, on one line, whoever asked for
+	 * it: this is the one event a window that covers the desktop depends on
+	 * and neither side's log shows on its own -- the client only ever sees
+	 * the enter/leave that come of it, and a report of "the game lost the
+	 * focus and cannot be controlled" cannot be settled without knowing
+	 * which surface took it and when. A call that changes nothing is not
+	 * printed. Temporary, to be removed with the reports in
+	 * winfusion-desktop.c once the question is settled. */
+	{
+		struct weston_keyboard *kbd = weston_seat_get_keyboard(seat);
+		struct weston_surface *before = kbd ? kbd->focus : NULL;
+
+		weston_view_activate_input(view, seat, flags);
+
+		if (kbd && kbd->focus != before)
+			weston_log("winfusion-desktop: keyboard focus %s -> %s\n",
+				   focus_label(before), focus_label(kbd->focus));
+	}
 
 	if (shseat && shseat->focused_surface &&
 	    shseat->focused_surface != main_surface) {
@@ -3493,6 +3686,9 @@ activate(struct desktop_shell *shell, struct weston_view *view,
 
 	/* Update the surface’s layer. This brings it to the top of the stacking
 	 * order as appropriate. */
+	if (winfusion_desktop_role(es) >= 0)
+		winfusion_desktop_raise(es);
+
 	shell_surface_update_layer(shsurf);
 
 	if (shell->focus_animation_type != ANIMATION_NONE) {
@@ -3519,6 +3715,12 @@ activate_binding(struct weston_seat *seat,
 
 	main_surface = weston_surface_get_main_surface(focus_view->surface);
 	if (!get_shell_surface(main_surface))
+		return;
+
+	/* A structural surface of a placed desktop (the taskbar, the tray) is
+	 * not a window: clicking it must not take the focus away from the window
+	 * that has it. */
+	if (!winfusion_desktop_can_focus(main_surface))
 		return;
 
 	activate(shell, focus_view, seat, flags);
@@ -3881,13 +4083,13 @@ weston_view_set_initial_position(struct weston_view *view,
 				 struct desktop_shell *shell)
 {
 	struct weston_compositor *compositor = shell->compositor;
-	int32_t range_x, range_y;
-	int32_t x, y;
 	struct weston_output *output, *target_output = NULL;
 	struct shell_output *shoutput;
 	struct weston_seat *seat;
 	pixman_rectangle32_t area;
 	struct weston_coord_global pos;
+	struct shell_surface *shsurf;
+	const char *app_id;
 
 	/* As a heuristic place the new window on the same output as the
 	 * pointer. Falling back to the output containing 0, 0.
@@ -3918,26 +4120,35 @@ weston_view_set_initial_position(struct weston_view *view,
 		return;
 	}
 
-	/* Valid range within output where the surface will still be onscreen.
-	 * If this is negative it means that the surface is bigger than
-	 * output.
-	 */
 	assert(target_output);
 	shoutput = weston_output_get_shell_private(target_output);
 	get_output_work_area(shell, shoutput, &area);
 
-	x = area.x;
-	y = area.y;
-	range_x = area.width - view->surface->width;
-	range_y = area.height - view->surface->height;
+	/* Wine's "explorer.exe /desktop=shell" creates two independent toplevels
+	 * that both report app_id "explorer.exe": the virtual desktop window and
+	 * the Shell_TrayWnd taskbar. Wine already places the taskbar along the
+	 * bottom edge of its virtual screen, but Wayland gives clients no way to
+	 * request a toplevel position, so we have to recognise it here.
+	 *
+	 * Don't require the taskbar to match the output width: it is created
+	 * from GetSystemMetrics(SM_CXSCREEN) at a point where Wine may still be
+	 * using its default 1024-wide virtual screen, so it can legitimately be
+	 * narrower than the output (e.g. 1024 wide on a 1280 wide output). Match
+	 * on the shape instead - a very wide, very short window - which reliably
+	 * distinguishes the dock from the desktop window. */
+	shsurf = get_shell_surface(view->surface);
+	app_id = shsurf ? weston_desktop_surface_get_app_id(shsurf->desktop_surface) : NULL;
+	if (app_id && !strcmp(app_id, "explorer.exe") &&
+	    view->surface->width > 0 && view->surface->height > 0 &&
+	    view->surface->height <= area.height / 4 &&
+	    view->surface->width >= view->surface->height * 4) {
+		pos.c = weston_coord(area.x,
+				     area.y + area.height - view->surface->height);
+		weston_view_set_position(view, pos);
+		return;
+	}
 
-	if (range_x > 0)
-		x += random() % range_x;
-
-	if (range_y > 0)
-		y += random() % range_y;
-
-	pos.c = weston_coord(x, y);
+	pos.c = weston_coord(area.x, area.y);
 	weston_view_set_position(view, pos);
 }
 
@@ -4841,6 +5052,9 @@ wet_shell_init(struct weston_compositor *ec,
 
 	shell->desktop = weston_desktop_create(ec, &shell_desktop_api, shell);
 	if (!shell->desktop)
+		return -1;
+
+	if (winfusion_desktop_setup(shell) < 0)
 		return -1;
 
 	if (wl_global_create(ec->wl_display,
