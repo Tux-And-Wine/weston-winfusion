@@ -877,8 +877,22 @@ weston_surface_commit(struct weston_surface *surface)
 		weston_surface_state_merge_from(&sub->cached,
 						state,
 						surface);
-		if (sub->effectively_synchronized)
+		if (sub->effectively_synchronized) {
+			/* winfusion: a synchronized sub-surface parks the
+			 * commit -- and any presentation feedback inside it
+			 * -- in sub->cached until its parent surface
+			 * commits. If the parent never commits again, the
+			 * client's present request is never seen by a
+			 * repaint, and nothing in libweston ever reports
+			 * it. */
+			weston_log_paced(&comp->commit_deferred_pacer, 10, 1000,
+					 "commit deferred: surface %p reason=esync "
+					 "sub=%d sync=%d esync=%d\n",
+					 surface, sub != NULL,
+					 sub->synchronized,
+					 sub->effectively_synchronized);
 			return;
+		}
 
 		state = &sub->cached;
 	}
@@ -893,6 +907,41 @@ weston_surface_commit(struct weston_surface *surface)
 	 */
 	tq = weston_surface_find_parent_transaction_queue(comp, surface);
 	if (tq || !weston_surface_state_ready(surface, state)) {
+		/* winfusion: name the reason this commit is being held.
+		 * "fifo" and "timing" are library conditions that are
+		 * supposed to clear within a repaint or two; "tq" means an
+		 * earlier transaction for this same surface is still
+		 * parked, so this commit is queued behind it. Whichever it
+		 * is, the client is blocked in vkWaitForPresentKHR until
+		 * it clears -- and until now there was no way to tell
+		 * which one it was.
+		 *
+		 * fifo_ready is evaluated first and timing_ready only when
+		 * fifo is ready, mirroring the short-circuit inside
+		 * weston_surface_state_ready() so that this probe cannot
+		 * change behaviour. */
+		bool fifo_ready = weston_fifo_surface_state_ready(surface, state);
+		bool timing_ready = fifo_ready &&
+			weston_commit_timing_surface_state_ready(surface, state);
+
+		weston_log_paced(&comp->commit_deferred_pacer, 10, 1000,
+				 "commit deferred: surface %p reason=%s "
+				 "tq=%d fifo_ready=%d timing_ready=%d "
+				 "fifo_wait=%d fifo_barrier=%d "
+				 "tgt_valid=%d tgt_sat=%d tgt=%lld.%09ld "
+				 "surfout=%p sub=%d esync=%d\n",
+				 surface,
+				 tq ? "tq" : (fifo_ready ? "timing" : "fifo"),
+				 tq != NULL, fifo_ready, timing_ready,
+				 state->fifo_wait, surface->fifo_barrier,
+				 state->update_time.valid,
+				 state->update_time.satisfied,
+				 (long long)state->update_time.time.tv_sec,
+				 state->update_time.time.tv_nsec,
+				 surface->output,
+				 sub != NULL,
+				 sub ? sub->effectively_synchronized : 0);
+
 		weston_surface_create_transaction(comp, surface, state);
 		return;
 	}
