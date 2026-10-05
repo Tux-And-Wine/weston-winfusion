@@ -126,6 +126,11 @@ struct winfusion_output {
     uint64_t ahb_next_frame_id;
     /* A pool stall needs a paced retry on the next frame-timer tick. */
     bool repaint_retry;
+    /* A pool stall is reported once per stall episode: the flag says a stall
+     * has already been reported since the last frame that got a slot, so a
+     * compositor that has stopped presenting is one log line rather than one
+     * line per frame timer tick. */
+    bool pool_stall_reported;
 
     /* GL renders straight into the Android ANativeWindow. */
     bool gl_use_window;
@@ -261,6 +266,28 @@ winfusion_backend_create(struct weston_compositor *compositor,
         return NULL;
 
     backend->compositor = compositor;
+
+    /* 键盘自动重复。winfusion 的前后端都不给 compositor->kb_repeat_rate 赋值，
+     * weston_compositor_create() 的 zalloc 把它留成 0，而 0 的意思是"本 compositor
+     * 不产生重复"，于是 weston 给客户端发的是 repeat_info(0, 0)。Wine 的 wayland 驱动
+     * 收到 rate == 0 会执行 NtUserCallOneParam(FALSE, SetKeyboardAutoRepeat)，把自己
+     * server 端的自动重复整个关掉（dlls/winewayland.drv/wayland_keyboard.c 的
+     * keyboard_handle_repeat_info）—— 表现就是按住退格只删一个字符、按住方向键不动。
+     *
+     * 反过来只要这里给一个正的 rate，Wine 就会按 Windows 的原生方式自己产生重复：
+     * server/queue.c 的 key_repeat_timeout() 依 desktop->key_repeat.delay/period 反复
+     * 投递 WM_KEYDOWN（速率与延迟经 SPI_SETKEYBOARDSPEED/DELAY 换算）。这才是"按住不放"
+     * 应有的语义，游戏里轮询 GetAsyncKeyState 也不受影响。
+     *
+     * 注意：不要指望应用层把重复事件转进来。libweston/input.c 的 notify_key() 对
+     * "已经在按下的键"会直接丢掉再来的 PRESSED（"Ignore server-generated repeats."），
+     * 所以从 Android 转发的重复按下到不了 Wine —— 唯一的重复来源就是这里。
+     *
+     * 40/400 是 weston 自己的默认值（见 frontend/main.c 的 --key-repeat-rate 默认），
+     * Wine 会换算成 SPI speed 15 / delay 1。
+     */
+    compositor->kb_repeat_rate = 40;
+    compositor->kb_repeat_delay = 400;
     if (api)
         api->set_window = winfusion_output_set_window;
     wl_list_insert(&compositor->backend_list, &backend->base.link);
@@ -313,8 +340,12 @@ winfusion_backend_create(struct weston_compositor *compositor,
                        " synchronization support failed.\n");
 
         /* The AHB zero-copy protocol only makes sense with the GL renderer:
-         * the buffer has to be sampled as an EGLImage. */
-        if (winfusion_ahb_setup(compositor) < 0)
+         * the buffer has to be sampled as an EGLImage. The pixman renderer
+         * cannot consume client AHardwareBuffers, and advertising the global
+         * there would make clients commit buffers that are then dropped
+         * every frame. */
+        if (compositor->renderer->type == WESTON_RENDERER_GL &&
+            winfusion_ahb_setup(compositor) < 0)
             weston_log("Error: initializing winfusion AHB buffers failed.\n");
     }
 
@@ -843,6 +874,12 @@ winfusion_output_set_window(const struct weston_backend *backend_base,
             api->direct_present = false;
         }
         output->surface_absent = true;
+        /* Silently pausing presenting is a frozen screen with a healthy log:
+         * every client keeps running, the compositor keeps its state, and
+         * nothing is drawn because there is nothing to draw into. Say so, and
+         * say when it comes back. */
+        weston_log("winfusion-backend: Android Surface went away; presenting "
+                   "paused, the screen keeps its last frame\n");
         goto release_old;
     }
 
@@ -861,6 +898,9 @@ winfusion_output_set_window(const struct weston_backend *backend_base,
             goto release_old;
         }
     }
+    if (output->surface_absent)
+        weston_log("winfusion-backend: Android Surface present again; "
+                   "presenting resumes\n");
     output->surface_absent = false;
 
 release_old:
@@ -1126,15 +1166,20 @@ static int winfusion_output_repaint_pixman(struct weston_output *output_base)
     if (!slot) {
         /* A stall means the compositor has stopped presenting: every slot is
          * held by a frame the consumer has not released. Presenting is
-         * paused until the consumer releases one. */
-        weston_log("winfusion-backend: present pool stalled: no free AHB "
-                   "slot (%u slots); presenting is paused until the "
-                   "consumer releases one\n", output->ahb_slot_count);
+         * paused until the consumer releases one. Reported once per stall
+         * episode, not once per timer tick. */
+        if (!output->pool_stall_reported) {
+            output->pool_stall_reported = true;
+            weston_log("winfusion-backend: present pool stalled: no free AHB "
+                       "slot (%u slots); presenting is paused until the "
+                       "consumer releases one\n", output->ahb_slot_count);
+        }
         output->repaint_retry = true;
         weston_output_arm_frame_timer(output_base,
                                       output->finish_frame_timer);
         return 0;
     }
+    output->pool_stall_reported = false;
 
     output->ahb_next_frame_id++;
     if (!output->ahb_next_frame_id)
@@ -1302,6 +1347,9 @@ void winfusion_input_touch(const struct weston_backend *backend_base, int touchI
     pos.c.x = x;
     pos.c.y = y;
 
+    weston_log("winfusion-input: touch id=%d type=%d at %f,%f\n",
+               touchId, touchType, (double)x, (double)y);
+
     weston_compositor_get_time(&ts);
 
     if (touchType == WL_TOUCH_UP)
@@ -1322,6 +1370,8 @@ void winfusion_input_keyboard(const struct weston_backend *backend_base,
     struct winfusion_backend *backend = to_winfusion_backend(backend_base);
     struct weston_key_event event;
     struct timespec ts;
+
+    weston_log("winfusion-input: key code=%d state=%d\n", keyCode, keyState);
 
     weston_compositor_get_time(&ts);
 
@@ -1359,6 +1409,44 @@ void winfusion_input_pointer(const struct weston_backend *backend_base,
     notify_pointer_frame(&backend->winfusion_seat);
 }
 
+/* Give the pointer a position, so that a click which arrives before any
+ * motion still has somewhere to land.
+ *
+ * weston throws a button away when the pointer has no focus resource, and the
+ * focus only ever comes from a motion. That makes a click with no motion in
+ * front of it a click that is discarded before any client sees it: a tap on
+ * the on-screen touchpad, and the first click after the compositor started.
+ * The position used is the one weston already believes the pointer is at --
+ * this does not invent a place, it only makes the pending button and the
+ * pointer agree.
+ */
+static void
+winfusion_input_place_pointer(struct winfusion_backend *backend,
+                              struct timespec *ts)
+{
+    struct weston_pointer *pointer =
+            weston_seat_get_pointer(&backend->winfusion_seat);
+    struct weston_pointer_motion_event motion;
+    struct weston_coord_global pos;
+    struct weston_coord rel;
+
+    if (weston_pointer_has_focus_resource(pointer))
+        return;
+
+    pos = pointer->pos;
+    rel.x = 0;
+    rel.y = 0;
+
+    weston_log("winfusion-input: pointer had no position, placing it at "
+               "%d,%d so a click can land\n", (int) pos.c.x, (int) pos.c.y);
+
+    weston_pointer_motion_event_init(&motion, ts, &backend->winfusion_seat,
+                                     WESTON_POINTER_MOTION_ABS, &pos, &rel,
+                                     NULL);
+    notify_motion(&motion);
+    notify_pointer_frame(&backend->winfusion_seat);
+}
+
 void winfusion_input_button(const struct weston_backend *backend_base,
         int buttonCode, int buttonState)
 {
@@ -1367,6 +1455,11 @@ void winfusion_input_button(const struct weston_backend *backend_base,
     struct timespec ts;
 
     weston_compositor_get_time(&ts);
+
+    weston_log("winfusion-input: button code=%d state=%d\n",
+               buttonCode, buttonState);
+
+    winfusion_input_place_pointer(backend, &ts);
 
     weston_pointer_button_event_init(&event, &ts, &backend->winfusion_seat,
                                      buttonCode, buttonState);
@@ -1382,6 +1475,9 @@ void winfusion_input_axis(const struct weston_backend *backend_base, int axisTyp
     struct timespec ts;
 
     weston_compositor_get_time(&ts);
+
+    weston_log("winfusion-input: axis type=%d value=%f discrete=%d/%d\n",
+               axisType, (double)value, hasDiscrete, discrete);
 
     weston_pointer_axis_event_init(&axisEvent, &ts, &backend->winfusion_seat,
                                    axisType, value, hasDiscrete, discrete);
