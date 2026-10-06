@@ -2891,6 +2891,22 @@ notify_keyboard_focus_out(struct weston_seat *seat)
 				      WL_KEYBOARD_KEY_STATE_RELEASED);
 	}
 
+	/* 上面已经把每个"还按着"的键按释放处理了（wl_keyboard.leave 的语义就是"把所有键
+	 * 当成松开"），按下集合本身也必须清掉：notify_key() 用这个集合去重
+	 * （"Ignore server-generated repeats."），留在里面等于把这个键永久判为"仍然按着"，
+	 * 此后每一次再按它都会被无声丢弃。
+	 *
+	 * 现实后果：winfusion 的窗口焦点频繁切换（wine 桌面里开窗/激活），只要有键在按住状态
+	 * 下撞上一次焦点切换，那个键就死了；卡住的若是 Ctrl / Shift，就是"组合键从此再也用不了"
+	 * ——按住 Ctrl 看上去什么都没发生。客户端那边（wine）在 leave 时已经把键全部释放了，
+	 * 却因为这里不去重清空而再也收不到该键的按下，两边状态就此错开。
+	 */
+	if (keyboard->keys.size > 0) {
+		weston_log("winfusion: kbd focus out, released %zu held key(s)\n",
+			   keyboard->keys.size / sizeof(uint32_t));
+		keyboard->keys.size = 0;
+	}
+
 	seat->modifier_state = 0;
 
 	weston_keyboard_set_focus(keyboard, NULL);

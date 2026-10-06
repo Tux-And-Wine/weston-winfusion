@@ -278,6 +278,28 @@ winfusion_backend_create(struct weston_compositor *compositor,
         return NULL;
 
     backend->compositor = compositor;
+
+    /* 键盘自动重复。winfusion 的前后端都不给 compositor->kb_repeat_rate 赋值，
+     * weston_compositor_create() 的 zalloc 把它留成 0，而 0 的意思是"本 compositor
+     * 不产生重复"，于是 weston 给客户端发的是 repeat_info(0, 0)。Wine 的 wayland 驱动
+     * 收到 rate == 0 会执行 NtUserCallOneParam(FALSE, SetKeyboardAutoRepeat)，把自己
+     * server 端的自动重复整个关掉（dlls/winewayland.drv/wayland_keyboard.c 的
+     * keyboard_handle_repeat_info）—— 表现就是按住退格只删一个字符、按住方向键不动。
+     *
+     * 反过来只要这里给一个正的 rate，Wine 就会按 Windows 的原生方式自己产生重复：
+     * server/queue.c 的 key_repeat_timeout() 依 desktop->key_repeat.delay/period 反复
+     * 投递 WM_KEYDOWN（速率与延迟经 SPI_SETKEYBOARDSPEED/DELAY 换算）。这才是"按住不放"
+     * 应有的语义，游戏里轮询 GetAsyncKeyState 也不受影响。
+     *
+     * 注意：不要指望应用层把重复事件转进来。libweston/input.c 的 notify_key() 对
+     * "已经在按下的键"会直接丢掉再来的 PRESSED（"Ignore server-generated repeats."），
+     * 所以从 Android 转发的重复按下到不了 Wine —— 唯一的重复来源就是这里。
+     *
+     * 40/400 是 weston 自己的默认值（见 frontend/main.c 的 --key-repeat-rate 默认），
+     * Wine 会换算成 SPI speed 15 / delay 1。
+     */
+    compositor->kb_repeat_rate = 40;
+    compositor->kb_repeat_delay = 400;
     if (api)
         api->release_output_buffer = winfusion_release_output_buffer;
     if (api)
