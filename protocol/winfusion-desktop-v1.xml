@@ -1,0 +1,206 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="winfusion_desktop_v1">
+  <copyright>
+    Copyright © 2026 WinFusion
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <description summary="client-owned placement, layering and activation">
+    This global lets a client be its own window manager: it states where a
+    surface belongs, on which layer, where in the stacking order, and whether
+    it may be activated.
+
+    xdg-shell deliberately gives all placement authority to the compositor,
+    which a Windows-style desktop nested inside one compositor cannot live
+    with: such a desktop owns the geometry, the Z order and the focus of
+    every window it manages, and expects the host to display a faithful copy
+    of that state. Without a way to hand that state over, the compositor's
+    own policy (cascade placement, decorations, its own focus handover) wins
+    and the nested desktop shows up as a broken, unstyled set of unrelated
+    windows.
+
+    A compositor binding this global must apply the requests below verbatim,
+    without asking the client to reconfigure. Clients that never create a
+    zwp_winfusion_surface_v1 keep the plain xdg-shell behaviour.
+
+    There is deliberately no configure event and no size request: this
+    protocol replaces the compositor's placement policy, it does not negotiate
+    it. A surface's size is the size of the buffer it attaches, exactly as in
+    the core protocol.
+
+    This protocol is compositor-agnostic and must not be taught anything
+    about specific clients: every decision is made by the client and only
+    translated here.
+  </description>
+
+  <interface name="zwp_winfusion_surface_v1" version="1">
+    <description summary="placement control for one surface">
+      Created by zwp_winfusion_desktop_v1.get_surface, before or after the
+      wl_surface is mapped. Requests may be sent in any order, and are
+      accumulated until they can be applied. Applying them must be cheap and
+      idempotent: a compositor may ignore a request whose value is unchanged.
+    </description>
+
+    <enum name="role">
+      <description summary="structural role of the surface"/>
+      <entry name="normal" value="0"
+             summary="ordinary application window: placed and stacked as told, and may hold the focus"/>
+      <entry name="desktop" value="1"
+             summary="desktop canvas: pinned to the bottom of the background layer, never decorated, never activated, never closed"/>
+      <entry name="panel" value="2"
+             summary="taskbar/tray-like surface: rendered in its own band above the ordinary windows, so that a window can cover it only by asking for the fullscreen layer; never holds the focus, never closed"/>
+      <entry name="override" value="3"
+             summary="always-on-top application window: shares the top layer with the panels and is ordered among them by the client, and may hold the focus"/>
+    </enum>
+
+    <enum name="layer">
+      <description summary="which layer the surface is rendered in"/>
+      <entry name="background" value="0" summary="below all normal surfaces"/>
+      <entry name="normal" value="1" summary="the ordinary windows, in the order the client keeps them in"/>
+      <entry name="top" value="2" summary="the band above the ordinary windows: the panels, the tray, and the always-on-top windows"/>
+      <entry name="fullscreen" value="3" summary="the band above the panels: a window that covers the whole desktop, which is the only way an ordinary window ever gets over a panel"/>
+    </enum>
+
+    <request name="set_role">
+      <description summary="state the structural role of the surface">
+        The role can be stated again later: a window may become always-on-top
+        or stop being it while it lives, and the last role stated wins.
+      </description>
+      <arg name="role" type="uint" enum="role"/>
+    </request>
+
+    <request name="set_position">
+      <description summary="place the surface at an absolute position">
+        The position is the top-left corner of the surface's own geometry, in
+        the compositor's coordinate space, and is authoritative: the
+        compositor must not relocate the surface afterwards, and must not
+        change the position as a side effect of activating, resizing or
+        mapping it.
+      </description>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+    </request>
+
+    <request name="set_layer">
+      <description summary="state the layer the surface belongs to">
+        The layer is stated, not asked for: the compositor does not promote a
+        surface on its own, and does not demote it either. So the client states
+        the layer again when what it describes stops being true -- a window
+        that covered the whole desktop and then stopped covering it says so by
+        stating the normal layer. What a layer change does to the place inside
+        the layer is up to the compositor, but a surface never keeps a place it
+        had in a layer it has left.
+      </description>
+      <arg name="layer" type="uint" enum="layer"/>
+    </request>
+
+    <request name="set_stacking">
+      <description summary="state the position inside the current layer">
+        With a null sibling, below = 0 raises the surface to the top of its
+        layer and below = 1 lowers it to the bottom. With a non-null sibling,
+        below = 1 places the surface directly under the sibling and below = 0
+        directly above it; a sibling that is unknown to the compositor, or
+        that lives in another layer, is ignored and the request becomes a
+        no-op. Stacking never moves a surface to another layer.
+
+        A sibling can only name a surface of the client that states it, since
+        a wl_resource belongs to one client: a window manager that hands its
+        own Z order over states the end of the layer, and leaves the windows it
+        cannot name to the compositor. Raising is stated rather than described,
+        so a compositor that has already applied a statement must not apply it
+        again on its own: the statement says what the client just did, not
+        where the surface stands, and a later statement about any other surface
+        takes the front away from it.
+      </description>
+      <arg name="sibling" type="object" interface="zwp_winfusion_surface_v1" allow-null="true"/>
+      <arg name="below" type="int"/>
+    </request>
+
+    <request name="activate">
+      <description summary="ask for the surface to be given focus">
+        The client states that this surface is its foreground surface and
+        expects the compositor to give it keyboard focus and raise it inside
+        its layer. The compositor may refuse, for instance while locked or
+        for a surface whose role is not normal.
+      </description>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the placement object">
+        Destroys this object, the surface itself is unaffected and goes back
+        to the compositor's own placement policy.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="zwp_winfusion_desktop_v1" version="1">
+    <description summary="global entry point">
+      Advertised by compositors that are willing to follow client placement.
+      A client that requires it should wait for this global before creating
+      its first window, and should fall back to plain xdg-shell if the global
+      is absent.
+    </description>
+
+    <request name="get_surface">
+      <description summary="create a placement object for a surface">
+        Creates a zwp_winfusion_surface_v1 for surface. Creating more than one
+        placement object for the same wl_surface is a protocol error.
+      </description>
+      <arg name="id" type="new_id" interface="zwp_winfusion_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+
+    <request name="set_scale">
+      <description summary="state how much the whole desktop is enlarged by">
+        The client states that the desktop its surfaces make up is to be shown
+        enlarged by this factor, and centred on the output: every surface of
+        that desktop is enlarged about the desktop's origin, and the result is
+        placed in the middle of the output. The factor is stated as a fraction
+        with a denominator of 120, like wp_fractional_scale_v1, so that the
+        common ratios need no rounding.
+
+        This exists because a Windows desktop is a fixed piece of geometry of
+        the client's own choosing -- the mode the last fullscreen application
+        asked for -- while the output it is drawn on has a size the client does
+        not control. An application that asks for a smaller mode expects the
+        display to show that mode, which means showing the desktop enlarged, and
+        a display shows a mode it is not natively sized for centred rather than
+        in a corner.
+
+        The client states this rather than doing the enlarging itself, and that
+        is the point of it: a surface whose contents the client does not draw --
+        a Vulkan swapchain, which the host's WSI attaches directly to the
+        surface the compositor shows -- would otherwise be enlarged by the
+        compositor while its producer kept drawing at the unenlarged size, and
+        the two would no longer agree. Enlarging the desktop as a whole leaves
+        every surface stating its own true size.
+
+        A factor of 1, the default, means the desktop fills the output. Values
+        below 1 are not meaningful and are ignored: a desktop larger than the
+        output is shown at its own size, since what it asks for is a screen of
+        its size, which the output cannot be made into. Stating the factor
+        again replaces it; the compositor applies it to the desktop as it stands
+        at that moment.
+      </description>
+      <arg name="scale" type="uint" summary="numerator of the factor, denominator 120"/>
+    </request>
+  </interface>
+</protocol>
