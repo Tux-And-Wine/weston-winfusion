@@ -620,6 +620,33 @@ weston_surface_schedule_repaint(struct weston_surface *surface,
 		if (visible_mask & (1u << output->id))
 			weston_output_schedule_repaint(output);
 	}
+
+	/* winfusion: a surface that no output owns is a surface in no paint node
+	 * list at all, and the only thing that ever answers its frame callbacks and
+	 * its presentation feedback is the orphan sweep inside
+	 * weston_output_repaint(). That sweep only runs during a repaint, and this
+	 * surface cannot cause one through damage -- it is in no list to be damaged
+	 * from. A client blocked on either answer (vkWaitForPresentKHR, or
+	 * eglSwapBuffers with a swap interval) never commits again, so this commit
+	 * is the last chance to ask for the repaint that would answer it. Without
+	 * this the desktop keeps working and the game stays frozen on its last
+	 * frame: that is both the DXVK "logo flashes, then dead" report and the
+	 * wined3d black window, which differ only in whether the client waits for
+	 * an answer before drawing again.
+	 *
+	 * The condition is deliberately "no output at all", not "not visible": an
+	 * occluded surface still has an output, and asking for a repaint on every
+	 * commit of a covered window is the repaint storm this file already warns
+	 * about elsewhere. */
+	if (!surface->output &&
+	    (!wl_list_empty(&surface->frame_callback_list) ||
+	     !wl_list_empty(&surface->feedback_list)))
+	{
+		wl_list_for_each(output, &surface->compositor->output_list, link) {
+			weston_output_schedule_repaint(output);
+			break;
+		}
+	}
 }
 
 static void

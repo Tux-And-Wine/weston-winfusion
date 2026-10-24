@@ -4105,6 +4105,7 @@ weston_output_repaint(struct weston_output *output)
 	struct weston_compositor *ec = output->compositor;
 	struct weston_paint_node *pnode;
 	struct weston_view *view;
+	struct weston_output *out;
 	struct weston_animation *animation, *next;
 	struct wl_resource *cb, *cnext;
 	struct wl_list frame_callback_list;
@@ -4351,6 +4352,63 @@ weston_output_repaint(struct weston_output *output)
 			}
 			if (has_fb) {
 				weston_presentation_feedback_discard_list(&surf->feedback_list);
+				completed_fb = true;
+			}
+		}
+
+		/* winfusion: a request that is still parked -- the commit carrying
+		 * it was never applied, because the surface is in fifo wait or the
+		 * commit was merged into a synchronized sub-surface -- is only
+		 * reported above, and reporting it does not unblock anybody. The
+		 * client is waiting for the frame *before* the parked one, and
+		 * that one is the committed one this loop has just answered, so
+		 * the fifo does release and the parked commit does get applied on
+		 * the next round. That is the ordinary case and it is left alone.
+		 *
+		 * What is not ordinary is a surface that owns no paint node on any
+		 * output: nothing will ever apply its commit, so the frame it is
+		 * waiting for is never going to be painted, and the fifo it is
+		 * holding will never be released by anything else either. A client
+		 * in that state -- a swapchain whose view fell out of the scene
+		 * graph -- blocks in vkWaitForPresentKHR or eglSwapBuffers with
+		 * nothing left to break the cycle, because a commit that schedules
+		 * no repaint is also a commit nobody answers. Answering the parked
+		 * request here is what lets its commit be applied at all; the
+		 * frame callback is completed as done rather than discarded,
+		 * because the client asked for it after a commit that is about to
+		 * be applied, not after one that was painted.
+		 *
+		 * The guard is the paint node, and only "none anywhere": a surface
+		 * that owns one on some output is painted or throttled by
+		 * somebody, and a covered surface must keep waiting -- that is
+		 * what frame throttling is. */
+		if ((pend_fcb || pend_fb || cached_fb)) {
+			bool any = false;
+
+			wl_list_for_each(out, &surf->compositor->output_list,
+					 link) {
+				if (weston_view_find_paint_node(view, out)) {
+					any = true;
+					break;
+				}
+			}
+			if (!any) {
+				if (pend_fcb) {
+					wl_list_insert_list(&frame_callback_list,
+							    &surf->pending.frame_callback_list);
+					wl_list_init(&surf->pending.frame_callback_list);
+					completed_fcb = true;
+				}
+				if (cached_fb) {
+					struct weston_subsurface *csub =
+						weston_surface_to_subsurface(surf);
+					weston_presentation_feedback_discard_list(
+						&csub->cached.feedback_list);
+				}
+				if (pend_fb) {
+					weston_presentation_feedback_discard_list(
+						&surf->pending.feedback_list);
+				}
 				completed_fb = true;
 			}
 		}
