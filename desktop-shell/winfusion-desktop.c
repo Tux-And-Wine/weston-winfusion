@@ -190,6 +190,12 @@ struct winfusion_desktop {
 	double scaled_scale;
 	int scaled_desk_w, scaled_desk_h;
 	int scaled_output_w, scaled_output_h;
+
+	/* Watches every surface the compositor creates, so that a sub-surface
+	 * committing on its own -- the Vulkan/OpenGL swapchain of a game, which
+	 * the host WSI attaches straight to a sub-surface of the window -- gets
+	 * the same rescue a placed surface gets. See subsurface_watch_commit(). */
+	struct wl_listener surface_created;
 };
 
 static struct wl_list winfusion_desktops;	/* struct winfusion_desktop::link */
@@ -2273,6 +2279,91 @@ bind_winfusion_desktop(struct wl_client *client, void *data,
 				       instance, NULL);
 }
 
+/* A sub-surface is where a swapchain lives, and it commits on its own: the
+ * window surface above it stops committing once it has its dummy buffer, so
+ * nothing in the placement path runs for the frames that matter. A sub-surface
+ * view that has lost its paint node -- to a view list rebuild, to a layer
+ * change, to a scale statement -- is then never given one again, and a client
+ * waiting for a frame callback or a presentation feedback on it waits forever:
+ * vkWaitForPresentKHR and eglSwapBuffers block, the render thread stops, and
+ * the window freezes on its last frame while the rest of the desktop keeps
+ * working. That is the "fullscreen, moves for a few seconds, then dead" report.
+ *
+ * The rescue is the one placement_ensure_paint_node() already performs, run
+ * from the sub-surface's own commit. It is a no-op for a view that owns a paint
+ * node -- the only case where it acts is "no paint node at all" -- so a game
+ * that is painting normally pays two pointer walks per frame and nothing else.
+ */
+struct subsurface_watch
+{
+	struct wl_listener commit;
+	struct wl_listener destroy;
+	struct weston_surface *surface;
+};
+
+static void
+subsurface_watch_destroy(struct wl_listener *listener, void *data)
+{
+	struct subsurface_watch *watch =
+		wl_container_of(listener, watch, destroy);
+
+	wl_list_remove(&watch->commit.link);
+	wl_list_remove(&watch->destroy.link);
+	free(watch);
+}
+
+static void
+subsurface_watch_commit(struct wl_listener *listener, void *data)
+{
+	struct subsurface_watch *watch =
+		wl_container_of(listener, watch, commit);
+	struct weston_surface *surface = watch->surface;
+	struct weston_view *view, *root;
+	struct winfusion_surface *state;
+	struct shell_surface *shsurf;
+
+	if (wl_list_empty(&surface->views))
+		return;
+	view = wl_container_of(surface->views.next, view, surface_link);
+
+	/* Only a view that hangs off another one needs this: a top-level is
+	 * placed by the client and already goes through the placement path on
+	 * every commit of its own. */
+	if (!view->geometry.parent)
+		return;
+
+	root = view;
+	while (root->geometry.parent)
+		root = root->geometry.parent;
+
+	/* The root has to belong to a desktop this shell manages the placement
+	 * of; anything else is a plain desktop and keeps the plain behaviour. */
+	state = state_for_surface(root->surface);
+	if (!state)
+		return;
+
+	shsurf = get_shell_surface(root->surface);
+	if (shsurf && placement_ensure_paint_node(state, shsurf))
+		force_full_repaint(surface);
+}
+
+static void
+winfusion_desktop_surface_created(struct wl_listener *listener, void *data)
+{
+	struct weston_surface *surface = data;
+	struct subsurface_watch *watch;
+
+	watch = zalloc(sizeof *watch);
+	if (!watch)
+		return;
+
+	watch->surface = surface;
+	watch->commit.notify = subsurface_watch_commit;
+	watch->destroy.notify = subsurface_watch_destroy;
+	wl_signal_add(&surface->commit_signal, &watch->commit);
+	wl_signal_add(&surface->destroy_signal, &watch->destroy);
+}
+
 int
 winfusion_desktop_setup(struct desktop_shell *shell)
 {
@@ -2299,6 +2390,10 @@ winfusion_desktop_setup(struct desktop_shell *shell)
 	}
 
 	wl_list_insert(&winfusion_desktops, &instance->link);
+
+	instance->surface_created.notify = winfusion_desktop_surface_created;
+	wl_signal_add(&shell->compositor->create_surface_signal,
+		      &instance->surface_created);
 
 	return 0;
 }

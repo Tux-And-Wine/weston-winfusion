@@ -1463,32 +1463,6 @@ shell_surface_activate(struct shell_surface *shsurf)
 		sync_surface_activated_state(shsurf);
 }
 
-/* Fallback from the first attempt at a Wine virtual desktop, kept until the
- * client-side placement is confirmed on a device. As it stands it never
- * matches anything: Wine does not title any window "Wine Desktop Icons" (the
- * desktop window is "<name> - Wine Desktop", and the shortcut grid is painted
- * by that same window rather than by one of its own), so every Wine window
- * already goes through the paths below it. Once winewayland.drv states its
- * own placement through winfusion_desktop_v1, this helper and the checks that
- * call it can all be deleted. */
-static bool
-is_wine_desktop_window(struct weston_view *view)
-{
-	struct shell_surface *shsurf;
-	const char *app_id;
-	const char *title;
-
-	shsurf = get_shell_surface(view->surface);
-	if (!shsurf)
-		return false;
-
-	app_id = weston_desktop_surface_get_app_id(shsurf->desktop_surface);
-	title = weston_desktop_surface_get_title(shsurf->desktop_surface);
-
-	return app_id && !strcmp(app_id, "explorer.exe") &&
-	       title && !strcmp(title, "Wine Desktop Icons");
-}
-
 /* The surface will be inserted into the list immediately after the link
  * returned by this function (i.e. will be stacked immediately above the
  * returned link). */
@@ -1504,13 +1478,6 @@ shell_surface_calculate_layer_link (struct shell_surface *shsurf)
 
 	if (client_layer >= 0)
 		return winfusion_desktop_layer_entry(shsurf->shell, client_layer);
-
-	/* Keep the Wine desktop window on the background layer, behind all
-	 * application windows and the taskbar. This check must precede the
-	 * fullscreen branch because Wine may infer fullscreen from the window
-	 * geometry before the compositor rejects that request. */
-	if (is_wine_desktop_window(shsurf->view))
-		return &shsurf->shell->background_layer.view_list;
 
 	if (weston_desktop_surface_get_fullscreen(shsurf->desktop_surface) &&
 	    !shsurf->state.lowered) {
@@ -2170,11 +2137,7 @@ map(struct desktop_shell *shell, struct shell_surface *shsurf)
 		weston_view_set_output(shsurf->view, w_output);
 	}
 
-	/* The Wine desktop window must not take activation: it is pinned to
-	 * the background layer and must never be raised above the taskbar or
-	 * application windows by being activated. */
-	if (!shell->locked && winfusion_desktop_may_activate(surface) &&
-	    !is_wine_desktop_window(shsurf->view)) {
+	if (!shell->locked && winfusion_desktop_may_activate(surface)) {
 		wl_list_for_each(seat, &compositor->seat_list, link)
 			activate(shell, shsurf->view, seat,
 				 WESTON_ACTIVATE_FLAG_CONFIGURE |
@@ -2329,10 +2292,6 @@ desktop_surface_committed(struct weston_desktop_surface *desktop_surface,
 		pos = weston_view_get_pos_offset_global(view);
 		weston_view_set_position_with_offset(shsurf->view, pos, offset);
 	}
-
-	/* Layer membership may depend on the surface size (Wine desktop
-	 * window recognition), re-evaluate it on every committed size. */
-	shell_surface_update_layer(shsurf);
 
 	/* Each of the steps above is compositor policy, and most of them can
 	 * move the view. For a surface whose placement the client states, none
@@ -2515,8 +2474,7 @@ desktop_surface_fullscreen_requested(struct weston_desktop_surface *desktop_surf
 	 * fixed by the client, and the layer it picked has to win over the
 	 * fullscreen layer. */
 	if (!winfusion_desktop_may_fullscreen(
-			weston_desktop_surface_get_surface(desktop_surface)) ||
-	    is_wine_desktop_window(shsurf->view)) {
+			weston_desktop_surface_get_surface(desktop_surface))) {
 		set_fullscreen(shsurf, false, NULL);
 		return;
 	}
@@ -2786,7 +2744,7 @@ background_committed(struct weston_surface *es,
 	winfusion_desktop_log_background_layer(shell, "bg-commit");
 
 	weston_view_move_to_layer(sh_output->background_view,
-		winfusion_desktop_layer_background_entry(shell));
+				 winfusion_desktop_layer_background_entry(shell));
 
 	winfusion_desktop_log_background_layer(shell, "bg-commit-done");
 
@@ -3656,7 +3614,7 @@ activate(struct desktop_shell *shell, struct weston_view *view,
 		weston_view_activate_input(view, seat, flags);
 
 		if (kbd && kbd->focus != before)
-			weston_log("winfusion-desktop: keyboard focus %s -> %s\n",
+			weston_log("winfusion-desktop: keyboard focus %s -> %s" "\n",
 				   focus_label(before), focus_label(kbd->focus));
 	}
 
@@ -4083,13 +4041,13 @@ weston_view_set_initial_position(struct weston_view *view,
 				 struct desktop_shell *shell)
 {
 	struct weston_compositor *compositor = shell->compositor;
+	int32_t range_x, range_y;
+	int32_t x, y;
 	struct weston_output *output, *target_output = NULL;
 	struct shell_output *shoutput;
 	struct weston_seat *seat;
 	pixman_rectangle32_t area;
 	struct weston_coord_global pos;
-	struct shell_surface *shsurf;
-	const char *app_id;
 
 	/* As a heuristic place the new window on the same output as the
 	 * pointer. Falling back to the output containing 0, 0.
@@ -4120,35 +4078,26 @@ weston_view_set_initial_position(struct weston_view *view,
 		return;
 	}
 
+	/* Valid range within output where the surface will still be onscreen.
+	 * If this is negative it means that the surface is bigger than
+	 * output.
+	 */
 	assert(target_output);
 	shoutput = weston_output_get_shell_private(target_output);
 	get_output_work_area(shell, shoutput, &area);
 
-	/* Wine's "explorer.exe /desktop=shell" creates two independent toplevels
-	 * that both report app_id "explorer.exe": the virtual desktop window and
-	 * the Shell_TrayWnd taskbar. Wine already places the taskbar along the
-	 * bottom edge of its virtual screen, but Wayland gives clients no way to
-	 * request a toplevel position, so we have to recognise it here.
-	 *
-	 * Don't require the taskbar to match the output width: it is created
-	 * from GetSystemMetrics(SM_CXSCREEN) at a point where Wine may still be
-	 * using its default 1024-wide virtual screen, so it can legitimately be
-	 * narrower than the output (e.g. 1024 wide on a 1280 wide output). Match
-	 * on the shape instead - a very wide, very short window - which reliably
-	 * distinguishes the dock from the desktop window. */
-	shsurf = get_shell_surface(view->surface);
-	app_id = shsurf ? weston_desktop_surface_get_app_id(shsurf->desktop_surface) : NULL;
-	if (app_id && !strcmp(app_id, "explorer.exe") &&
-	    view->surface->width > 0 && view->surface->height > 0 &&
-	    view->surface->height <= area.height / 4 &&
-	    view->surface->width >= view->surface->height * 4) {
-		pos.c = weston_coord(area.x,
-				     area.y + area.height - view->surface->height);
-		weston_view_set_position(view, pos);
-		return;
-	}
+	x = area.x;
+	y = area.y;
+	range_x = area.width - view->surface->width;
+	range_y = area.height - view->surface->height;
 
-	pos.c = weston_coord(area.x, area.y);
+	if (range_x > 0)
+		x += random() % range_x;
+
+	if (range_y > 0)
+		y += random() % range_y;
+
+	pos.c = weston_coord(x, y);
 	weston_view_set_position(view, pos);
 }
 
