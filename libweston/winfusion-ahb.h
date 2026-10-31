@@ -11,7 +11,7 @@ struct weston_compositor;
 #endif
 
 /*
- * A wl_buffer backed by an AHardwareBuffer that a client process shared
+ * A wl_buffer backed by an AHardwareBuffer that a producer process shared
  * with the compositor through a socket. The compositor imports it as an
  * EGLImage, so frames never touch the CPU.
  *

@@ -36,21 +36,18 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#include <GLES2/gl2.h>
 #include <android/native_window.h>
 #include <libweston/backend-winfusion.h>
 #include <libweston/windowed-output-api.h>
 #include "linux-explicit-synchronization.h"
-#include "linux-drm-syncobj.h"
+#include "winfusion-ahb.h"
+#include "shared/helpers.h"
 #include "pixel-formats.h"
 #include "pixman-renderer.h"
 #include "shared/weston-drm-fourcc.h"
-#include "shared/timespec-util.h"
 #include "renderer-gl/gl-renderer.h"
 #include "backend.h"
 #include "libweston-internal.h"
-#include "shared/weston-egl-ext.h"
-#include "winfusion-ahb.h"
 
 #define DEFAULT_OUTPUT_REPAINT_REFRESH 60000 // (mHz) = 60Hz
 #define MAX_OUTPUT_REPAINT_REFRESH 1000000 // (mHz) = 1000Hz
@@ -58,6 +55,7 @@
 #define WINFUSION_HEAD_MODEL "winfusion"
 #define WINFUSION_SEAT_NAME "winfusion"
 #define WINFUSION_TOUCH_DEVICE_PATH "winfusion-touch"
+
 /*
  * Async AHB present pool.
  *
@@ -88,12 +86,9 @@ struct winfusion_ahb_slot {
     struct winfusion_output *output;
     AHardwareBuffer *buffer;
     weston_renderbuffer_t render_buffer;
-    bool backend_owns_buffer;
     uint32_t buffer_id;
     uint64_t frame_id;
     enum winfusion_ahb_slot_state state;
-    struct wl_event_source *producer_fence_source;
-    int producer_fence_fd;
     struct wl_event_source *consumer_fence_source;
     int consumer_fence_fd;
     struct timespec entry;
@@ -125,48 +120,24 @@ struct winfusion_output {
     struct weston_mode mode;
     struct wl_event_source *finish_frame_timer;
     weston_renderbuffer_t render_buffer;
-    /* Async AHB present pool, used by pixman and GL GPU-direct output. */
+    /* Async AHB present pool, used by the pixman path. */
     struct winfusion_ahb_slot *ahb_slots;
     unsigned int ahb_slot_count;
     uint64_t ahb_next_frame_id;
-    bool ahb_use_async;
-    /* GL AHB present: GPU-direct (preferred) or readback fallback. */
-    AHardwareBuffer *gl_readback_ahb;
-    weston_renderbuffer_t gl_readback_rb;
-    uint32_t *gl_read_pixels; /* tightly packed; only for readback path */
-    uint32_t gl_ahb_stride;
-    bool gl_use_ahb;
-    bool gl_use_gpu_direct;
-    bool gl_fence_warned;
-    /* A pool stall or a failed pixman lock/unlock needs a paced retry on
-     * the next frame-timer tick, for both the pixman and GL paths. */
+    /* A pool stall needs a paced retry on the next frame-timer tick. */
     bool repaint_retry;
-    /* A pool stall is reported once per stall, and several stalls in a row are
-     * one episode: the flag says a stall has already been reported since the
-     * last frame that got a slot, so a compositor that has stopped presenting
-     * is one line rather than one line per frame timer tick. */
+    /* A pool stall is reported once per stall episode: the flag says a stall
+     * has already been reported since the last frame that got a slot, so a
+     * compositor that has stopped presenting is one log line rather than one
+     * line per frame timer tick. */
     bool pool_stall_reported;
-    /* Readback path only: the AHB is R8G8B8A8, which as a native uint32 is
-     * ABGR8888, so a swizzle is only needed if GL reads back ARGB8888. */
-    bool gl_readback_swizzle;
-    /* Direct present: GL renders straight into the Android ANativeWindow.
-     * No AHardwareBuffer round-trip and no Java-side recomposition. */
+
+    /* GL renders straight into the Android ANativeWindow. */
     bool gl_use_window;
     /* The Android Surface is gone (app backgrounded). Presenting is paused
      * until a new window arrives; the output stays enabled and its renderer
      * state is recreated in place on return. */
     bool surface_absent;
-
-    /* Rolling 1 Hz repaint statistics, see winfusion_output_account_frame(). */
-    struct timespec stat_since;
-    struct timespec stat_prev_present;
-    uint64_t stat_render_ns;
-    uint64_t stat_present_ns;
-    uint64_t stat_idle_ns;
-    uint32_t stat_frames;
-    uint32_t stat_pool_stalls;
-    uint32_t stat_stale_releases;
-    uint32_t stat_consumer_fence_failures;
 };
 
 static const uint32_t winfusion_pixel_formats[] = {
@@ -195,8 +166,6 @@ static void winfusion_output_disable_pixman(struct winfusion_output *);
 static void winfusion_output_disable_gl(struct winfusion_output *);
 static bool winfusion_output_set_window(const struct weston_backend *,
                                         ANativeWindow *);
-static void winfusion_release_output_buffer(const struct weston_backend *,
-                                            uint32_t, uint64_t, int);
 static int winfusion_output_set_size(struct weston_output *, int, int);
 static int winfusion_output_start_repaint_loop(struct weston_output *);
 static int winfusion_output_repaint_pixman(struct weston_output *);
@@ -213,9 +182,26 @@ void winfusion_input_pointer(const struct weston_backend *, int, float, float);
 void winfusion_input_button(const struct weston_backend *, int, int);
 void winfusion_input_axis(const struct weston_backend *, int, float, bool, int);
 
+// slot pool func
+static struct winfusion_ahb_slot *
+        winfusion_output_find_ahb_slot(struct winfusion_output *, uint32_t, uint64_t);
+static void winfusion_output_release_ahb_slots(struct winfusion_output *);
+static void winfusion_output_finish_slot(struct winfusion_ahb_slot *);
+static void winfusion_output_finish_slot_with_acquire_fence(
+        struct winfusion_ahb_slot *, int);
+static unsigned int winfusion_ahb_slot_count_from_env(void);
+static int winfusion_output_ensure_ahb_pool(struct winfusion_output *);
+static void winfusion_output_free_ahb_pool(struct winfusion_output *);
+static void winfusion_output_clear_consumer_fence(struct winfusion_ahb_slot *);
+static void winfusion_output_finish_consumer_fence(struct winfusion_ahb_slot *);
+static void winfusion_output_quarantine_slot(struct winfusion_ahb_slot *,
+                                             const char *, unsigned int, int);
+static bool winfusion_wait_fence_fd(int, short *, int *);
+static void winfusion_release_output_buffer(const struct weston_backend *,
+                                            uint32_t, uint64_t, int);
+
 // common func
 static int finish_frame_handler(void *data);
-static int winfusion_output_producer_fence_handler(int, uint32_t, void *);
 static int winfusion_output_consumer_fence_handler(int, uint32_t, void *);
 static void config_init_to_defaults(struct weston_winfusion_backend_config *);
 static inline struct winfusion_head *
@@ -226,22 +212,6 @@ static inline struct winfusion_output *
         to_winfusion_output(const struct weston_output *);
 static inline struct weston_winfusion_backend_api *
         get_winfusion_backend_api(const struct weston_compositor *);
-static struct winfusion_ahb_slot *
-winfusion_output_find_ahb_slot(struct winfusion_output *, uint32_t, uint64_t);
-static void winfusion_output_release_ahb_slots(struct winfusion_output *);
-static void winfusion_output_finish_slot(struct winfusion_ahb_slot *);
-static void winfusion_output_finish_slot_with_acquire_fence(
-        struct winfusion_ahb_slot *, int);
-static uint32_t winfusion_output_count_quarantined_slots(
-        struct winfusion_output *);
-static unsigned int winfusion_ahb_slot_count_from_env(void);
-static int winfusion_output_ensure_ahb_pool(struct winfusion_output *);
-static void winfusion_output_clear_consumer_fence(struct winfusion_ahb_slot *);
-static void winfusion_output_finish_consumer_fence(struct winfusion_ahb_slot *);
-static void winfusion_output_quarantine_slot(struct winfusion_ahb_slot *,
-                                             const char *, unsigned int,
-                                             int);
-static bool winfusion_wait_fence_fd(int, short *, int *);
 
 WL_EXPORT int
 weston_backend_init(struct weston_compositor *compositor,
@@ -319,8 +289,6 @@ winfusion_backend_create(struct weston_compositor *compositor,
     compositor->kb_repeat_rate = 40;
     compositor->kb_repeat_delay = 400;
     if (api)
-        api->release_output_buffer = winfusion_release_output_buffer;
-    if (api)
         api->set_window = winfusion_output_set_window;
     wl_list_insert(&compositor->backend_list, &backend->base.link);
 
@@ -328,8 +296,6 @@ winfusion_backend_create(struct weston_compositor *compositor,
             WESTON_PRESENTATION_CLOCKS_SOFTWARE;
     backend->base.destroy = winfusion_backend_destroy;
     backend->base.create_output = winfusion_output_create;
-
-    // TODO: support decorate here?
 
     backend->formats_count = ARRAY_LENGTH(winfusion_pixel_formats);
     backend->formats = pixel_format_get_array(
@@ -367,31 +333,20 @@ winfusion_backend_create(struct weston_compositor *compositor,
         if (ret < 0)
             goto err_free;
 
-        /* weston_compositor_init_renderer() only advertises zwp_linux_dmabuf
-         * once the renderer can import dma-bufs, which on GL hinges on EGL
-         * exposing EGL_EXT_image_dma_buf_import. Without it, Vulkan clients
-         * silently fall back to a per-frame shm copy, so state it plainly. */
-        weston_log("winfusion: client dmabuf import %s\n",
-                   compositor->renderer->import_dmabuf ?
-                   "available (zwp_linux_dmabuf advertised)" :
-                   "UNAVAILABLE (clients will fall back to shm copies)");
-
         /* Support zwp_linux_explicit_synchronization_unstable_v1 to enable
          * testing. */
         if (linux_explicit_synchronization_setup(compositor) < 0)
             weston_log("Error: initializing explicit "
                        " synchronization support failed.\n");
 
-        if (compositor->renderer->type == WESTON_RENDERER_GL) {
-            if ((compositor->capabilities & WESTON_CAP_EXPLICIT_SYNC) &&
-                linux_drm_syncobj_setup(
-                    compositor, compositor->renderer->gl->get_drm_device(
-                        compositor)) < 0)
-                weston_log("winfusion: linux-drm-syncobj-v1 unavailable\n");
-
-            if (winfusion_ahb_setup(compositor) < 0)
-                weston_log("Error: initializing winfusion AHB buffers failed.\n");
-        }
+        /* The AHB zero-copy protocol only makes sense with the GL renderer:
+         * the buffer has to be sampled as an EGLImage. The pixman renderer
+         * cannot consume client AHardwareBuffers, and advertising the global
+         * there would make clients commit buffers that are then dropped
+         * every frame. */
+        if (compositor->renderer->type == WESTON_RENDERER_GL &&
+            winfusion_ahb_setup(compositor) < 0)
+            weston_log("Error: initializing winfusion AHB buffers failed.\n");
     }
 
     if (winfusion_input_create(backend)) {
@@ -413,8 +368,6 @@ winfusion_backend_create(struct weston_compositor *compositor,
     return backend;
 
 err_free:
-    if (api)
-        api->release_output_buffer = NULL;
     if (api)
         api->set_window = NULL;
     wl_list_remove(&backend->base.link);
@@ -441,8 +394,6 @@ static void winfusion_backend_destroy(struct weston_backend *backend_base)
     }
 
     free(backend->formats);
-    if (api)
-        api->release_output_buffer = NULL;
     if (api)
         api->set_window = NULL;
     free(backend);
@@ -477,6 +428,64 @@ static void winfusion_head_destroy(struct weston_head *head_base)
 
     weston_head_release(&head->base);
     free(head);
+}
+
+static struct weston_output *
+winfusion_output_create(struct weston_backend * backend_base, const char *name)
+{
+    struct winfusion_backend *backend = to_winfusion_backend(backend_base);
+    struct weston_compositor *compositor = backend->compositor;
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(compositor);
+    struct winfusion_output *output;
+
+    if (!name) {
+        weston_log("Output name con't be null.\n");
+        return NULL;
+    }
+
+    if (!(output = zalloc(sizeof(*output))))
+        return NULL;
+
+    if (winfusion_output_ensure_ahb_pool(output) < 0) {
+        free(output);
+        return NULL;
+    }
+
+    weston_output_init(&output->base, compositor, name);
+
+    output->base.destroy = winfusion_output_destroy;
+    output->base.enable = winfusion_output_enable;
+    output->base.disable = winfusion_output_disable;
+    output->base.attach_head = NULL;
+    output->base.detach_head = NULL;
+
+    output->backend = backend;
+
+    weston_compositor_add_pending_output(&output->base, compositor);
+
+    if (api && api->notify_output_create)
+        api->notify_output_create(api->handle);
+
+    return &output->base;
+}
+
+static void winfusion_output_destroy(struct weston_output *output_base)
+{
+    struct winfusion_output *output = to_winfusion_output(output_base);
+    struct weston_winfusion_backend_api *api =
+            get_winfusion_backend_api(output_base->compositor);
+
+    winfusion_output_disable(&output->base);
+    weston_output_release(&output->base);
+
+    if (output->backend->output == output)
+        output->backend->output = NULL;
+    winfusion_output_free_ahb_pool(output);
+    free(output);
+
+    if (api && api->notify_output_destroy)
+        api->notify_output_destroy(api->handle);
 }
 
 static unsigned int
@@ -523,7 +532,6 @@ winfusion_output_ensure_ahb_pool(struct winfusion_output *output)
 
     for (unsigned int i = 0; i < count; i++) {
         output->ahb_slots[i].output = output;
-        output->ahb_slots[i].producer_fence_fd = -1;
         output->ahb_slots[i].consumer_fence_fd = -1;
         output->ahb_slots[i].state = WINFUSION_AHB_SLOT_FREE;
     }
@@ -539,63 +547,40 @@ winfusion_output_free_ahb_pool(struct winfusion_output *output)
     output->ahb_slot_count = 0;
 }
 
-static struct weston_output *
-winfusion_output_create(struct weston_backend * backend_base, const char *name)
+static struct winfusion_ahb_slot *
+winfusion_output_find_ahb_slot(struct winfusion_output *output,
+                               uint32_t buffer_id, uint64_t frame_id)
 {
-    struct winfusion_backend *backend = to_winfusion_backend(backend_base);
-    struct weston_compositor *compositor = backend->compositor;
-    struct weston_winfusion_backend_api *api =
-            get_winfusion_backend_api(compositor);
-    struct winfusion_output *output;
+    for (unsigned int i = 0; i < output->ahb_slot_count; i++) {
+        struct winfusion_ahb_slot *slot = &output->ahb_slots[i];
 
-    if (!name) {
-        weston_log("Output name con't be null.\n");
-        return NULL;
+        if (slot->buffer_id == buffer_id && slot->frame_id == frame_id &&
+            slot->state != WINFUSION_AHB_SLOT_FREE)
+            return slot;
     }
-
-    if (!(output = zalloc(sizeof(*output))))
-        return NULL;
-
-    if (winfusion_output_ensure_ahb_pool(output) < 0) {
-        free(output);
-        return NULL;
-    }
-
-    weston_output_init(&output->base, compositor, name);
-
-    output->base.destroy = winfusion_output_destroy;
-    output->base.enable = winfusion_output_enable;
-    output->base.disable = winfusion_output_disable;
-    output->base.attach_head = NULL;
-    output->base.detach_head = NULL;
-
-    output->backend = backend;
-    backend->output = output;
-
-    weston_compositor_add_pending_output(&output->base, compositor);
-
-    if (api && api->notify_output_create)
-        api->notify_output_create(api->handle);
-
-    return &output->base;
+    return NULL;
 }
 
-static void winfusion_output_destroy(struct weston_output *output_base)
+static void
+winfusion_output_release_ahb_slots(struct winfusion_output *output)
 {
-    struct winfusion_output *output = to_winfusion_output(output_base);
-    struct weston_winfusion_backend_api *api =
-            get_winfusion_backend_api(output_base->compositor);
+    unsigned int i;
 
-    winfusion_output_disable(&output->base);
-    if (output->backend->output == output)
-        output->backend->output = NULL;
-    weston_output_release(&output->base);
+    for (i = 0; i < output->ahb_slot_count; i++) {
+        struct winfusion_ahb_slot *slot = &output->ahb_slots[i];
 
-    winfusion_output_free_ahb_pool(output);
-    free(output);
-
-    if (api && api->notify_output_destroy)
-        api->notify_output_destroy(api->handle);
+        winfusion_output_clear_consumer_fence(slot);
+        if (slot->render_buffer) {
+            output->base.compositor->renderer->destroy_renderbuffer(
+                    slot->render_buffer);
+            slot->render_buffer = NULL;
+        }
+        slot->buffer = NULL;
+        slot->buffer_id = 0;
+        slot->frame_id = 0;
+        slot->state = WINFUSION_AHB_SLOT_FREE;
+    }
+    output->render_buffer = NULL;
 }
 
 static int winfusion_output_enable(struct weston_output *output_base)
@@ -607,10 +592,13 @@ static int winfusion_output_enable(struct weston_output *output_base)
             get_winfusion_backend_api(backend->compositor);
     int ret;
 
-    /* Only the GL window path sets this; every other path presents through
+    /* Only the GL window path sets this; the pixman path presents through
      * a buffer handed to the host. */
     if (api)
         api->direct_present = false;
+    if (api)
+        api->release_output_buffer = winfusion_release_output_buffer;
+    backend->output = output;
     output->surface_absent = false;
 
     output->finish_frame_timer = wl_event_loop_add_timer(
@@ -699,18 +687,21 @@ static int winfusion_output_enable_pixman(struct winfusion_output *output)
         if (!output->backend->next_buffer_id)
             output->backend->next_buffer_id++;
         slot->buffer_id = output->backend->next_buffer_id;
-        slot->backend_owns_buffer = false;
         slot->state = WINFUSION_AHB_SLOT_FREE;
     }
 
-    output->ahb_use_async = api &&
-            (api->notify_output_repaint_buffer_native ||
-             api->notify_output_repaint_buffer_async) &&
-            api->release_output_buffer;
-    weston_log("Pixman output using %u-slot AHardwareBuffer present "
-               "(%s host release)\n",
-               output->ahb_slot_count,
-               output->ahb_use_async ? "async" : "legacy synchronous");
+    /* The one present path needs the host's native SurfaceControl handoff
+     * and its release callback. Without them there is nothing to present
+     * into, so fail the enable instead of pretending another path exists. */
+    if (!api->notify_output_repaint_buffer_native ||
+        !api->release_output_buffer) {
+        weston_log("winfusion: native AHB present unavailable; "
+                   "pixman cannot start\n");
+        goto err_slots;
+    }
+
+    weston_log("Pixman output using %u-slot AHardwareBuffer present\n",
+               output->ahb_slot_count);
 
     return 0;
 
@@ -718,211 +709,6 @@ err_slots:
     winfusion_output_release_ahb_slots(output);
     renderer->pixman->output_destroy(&output->base);
 
-    return -1;
-}
-
-static void
-winfusion_output_release_ahb_slots(struct winfusion_output *output)
-{
-    bool producer_busy = false;
-    unsigned int i;
-
-    output->ahb_use_async = false;
-
-    for (i = 0; i < output->ahb_slot_count; i++) {
-        if (output->ahb_slots[i].producer_fence_source)
-            producer_busy = true;
-    }
-
-    /* A producer fence means this GL context may still reference a slot.
-     * Teardown is allowed one blocking wait before destroying renderbuffers. */
-    if (producer_busy)
-        glFinish();
-
-    for (i = 0; i < output->ahb_slot_count; i++) {
-        struct winfusion_ahb_slot *slot = &output->ahb_slots[i];
-
-        if (slot->producer_fence_source) {
-            wl_event_source_remove(slot->producer_fence_source);
-            slot->producer_fence_source = NULL;
-        }
-        if (slot->producer_fence_fd >= 0) {
-            close(slot->producer_fence_fd);
-            slot->producer_fence_fd = -1;
-        }
-        winfusion_output_clear_consumer_fence(slot);
-        if (slot->render_buffer) {
-            output->base.compositor->renderer->destroy_renderbuffer(
-                    slot->render_buffer);
-            slot->render_buffer = NULL;
-        }
-        if (slot->buffer && slot->backend_owns_buffer)
-            AHardwareBuffer_release(slot->buffer);
-        slot->buffer = NULL;
-        slot->backend_owns_buffer = false;
-        slot->buffer_id = 0;
-        slot->frame_id = 0;
-        slot->state = WINFUSION_AHB_SLOT_FREE;
-    }
-    output->render_buffer = NULL;
-}
-
-static void
-winfusion_output_release_gl_ahb(struct winfusion_output *output)
-{
-    winfusion_output_release_ahb_slots(output);
-
-    if (output->gl_readback_rb) {
-        output->base.compositor->renderer->destroy_renderbuffer(
-                output->gl_readback_rb);
-        output->gl_readback_rb = NULL;
-    }
-    if (output->gl_readback_ahb) {
-        AHardwareBuffer_release(output->gl_readback_ahb);
-        output->gl_readback_ahb = NULL;
-    }
-    free(output->gl_read_pixels);
-    output->gl_read_pixels = NULL;
-    output->gl_ahb_stride = 0;
-    output->gl_use_ahb = false;
-    output->gl_use_gpu_direct = false;
-    output->gl_readback_swizzle = false;
-}
-
-static int winfusion_output_enable_gl_ahb(struct winfusion_output *output)
-{
-    const struct weston_mode *mode = output->base.current_mode;
-    const struct weston_renderer *renderer = output->base.compositor->renderer;
-    struct weston_winfusion_backend_api *api =
-            get_winfusion_backend_api(output->base.compositor);
-    AHardwareBuffer_Desc desc = {};
-    unsigned int i;
-
-    const struct gl_renderer_fbo_options fbo_options = {
-            .fb_size = {
-                    .width = mode->width,
-                    .height = mode->height,
-            },
-            .area = {
-                    .x = 0,
-                    .y = 0,
-                    .width = mode->width,
-                    .height = mode->height,
-            },
-    };
-
-    if (!renderer->gl->output_fbo_create)
-        return -1;
-
-    if (renderer->gl->output_fbo_create(&output->base, &fbo_options) < 0) {
-        weston_log("Failed to create gl FBO output state\n");
-        return -1;
-    }
-
-    /* 1) GPU-direct: AHB as FBO color attachment (no glReadPixels). */
-    if (renderer->gl->create_ahb_renderbuffer) {
-        desc.width = mode->width;
-        desc.height = mode->height;
-        desc.layers = 1;
-        desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
-        /* GPU-direct slots are only ever sampled by the host through an
-         * EGLImage, which requires the same extensions that made
-         * create_ahb_renderbuffer() succeed in the first place. CPU_READ is
-         * deliberately absent: it would force the allocator into a
-         * CPU-readable heap and add GPU writeback cost for nothing. The
-         * readback fallback below uses its own buffer with CPU_READ. */
-        desc.usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
-                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
-
-        for (i = 0; i < output->ahb_slot_count; i++) {
-            struct winfusion_ahb_slot *slot = &output->ahb_slots[i];
-
-            if (AHardwareBuffer_allocate(&desc, &slot->buffer)) {
-                weston_log("Failed to allocate GL AHardwareBuffer[%u]\n", i);
-                goto gpu_fail;
-            }
-            slot->backend_owns_buffer = true;
-            slot->render_buffer =
-                    renderer->gl->create_ahb_renderbuffer(&output->base,
-                                                          slot->buffer);
-            if (!slot->render_buffer) {
-                weston_log("Failed to create AHB FBO renderbuffer[%u]\n", i);
-                goto gpu_fail;
-            }
-            output->backend->next_buffer_id++;
-            if (!output->backend->next_buffer_id)
-                output->backend->next_buffer_id++;
-            slot->buffer_id = output->backend->next_buffer_id;
-            slot->state = WINFUSION_AHB_SLOT_FREE;
-        }
-
-        output->render_buffer = output->ahb_slots[0].render_buffer;
-        output->gl_use_ahb = true;
-        output->gl_use_gpu_direct = true;
-        output->ahb_use_async = api &&
-                (api->notify_output_repaint_buffer_native ||
-                 api->notify_output_repaint_buffer_async) &&
-                api->release_output_buffer;
-        weston_log("GL output using GPU-direct %u-slot AHardwareBuffer present "
-                   "(%s host release)\n",
-                   output->ahb_slot_count,
-                   output->ahb_use_async ? "async" : "legacy synchronous");
-        return 0;
-
-gpu_fail:
-        winfusion_output_release_gl_ahb(output);
-        weston_log("GPU-direct AHB unavailable, trying readback path\n");
-        /* FBO output state from the first output_fbo_create remains valid. */
-    }
-
-    /* 2) Fallback: FBO + glReadPixels into AHB. */
-    {
-        /* gl-renderer picks read_format from EXT_read_format_bgra, so the
-         * renderbuffer has to follow it rather than assume ARGB8888. */
-        const struct pixel_format_info *format =
-                output->base.compositor->read_format;
-
-        desc = (AHardwareBuffer_Desc){
-                .width = mode->width,
-                .height = mode->height,
-                .layers = 1,
-                .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
-                .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
-                         AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
-                         AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-        };
-        if (!format)
-            goto err;
-        if (AHardwareBuffer_allocate(&desc, &output->gl_readback_ahb))
-            goto err;
-        AHardwareBuffer_describe(output->gl_readback_ahb, &desc);
-        output->gl_ahb_stride = desc.stride;
-        output->gl_read_pixels =
-                calloc((size_t) mode->width * mode->height, sizeof(uint32_t));
-        if (!output->gl_read_pixels)
-            goto err;
-        output->gl_readback_rb = renderer->create_renderbuffer(
-                &output->base, format, output->gl_read_pixels,
-                (int) mode->width * 4, NULL, NULL);
-        if (!output->gl_readback_rb)
-            goto err;
-
-        output->render_buffer = output->gl_readback_rb;
-        output->gl_use_ahb = true;
-        output->gl_use_gpu_direct = false;
-        /* The AHB holds R8G8B8A8, i.e. ABGR8888 read as a native uint32.
-         * Only ARGB8888 readback needs its red and blue channels swapped. */
-        output->gl_readback_swizzle =
-                format->format == DRM_FORMAT_ARGB8888;
-        weston_log("GL output using AHardwareBuffer present (readback, %s, swizzle=%s)\n",
-                   format->drm_format_name,
-                   output->gl_readback_swizzle ? "yes" : "no");
-        return 0;
-    }
-
-err:
-    winfusion_output_release_gl_ahb(output);
-    renderer->gl->output_destroy(&output->base);
     return -1;
 }
 
@@ -948,20 +734,13 @@ static int winfusion_output_enable_gl_window(struct winfusion_output *output)
             },
             .formats = backend->formats,
             .formats_count = backend->formats_count,
-            /* Weston paces composition with its output timer. Keep the Android
-             * swap non-vsynced so it cannot block Wayland request dispatch. */
-            .swap_interval_zero = true,
     };
 
-    if (!renderer->gl->output_window_create) {
-        weston_log("winfusion: direct-window unavailable: renderer has no "
-                   "window-output support\n");
+    if (!renderer->gl->output_window_create)
         return -1;
-    }
 
     if (renderer->gl->output_window_create(&output->base, &options) < 0) {
-        weston_log("winfusion: direct-window unavailable: EGL window "
-                   "creation failed\n");
+        weston_log("Failed to create GL window output for Android surface\n");
         return -1;
     }
 
@@ -979,25 +758,16 @@ static int winfusion_output_enable_gl(struct winfusion_output *output)
             get_winfusion_backend_api(output->base.compositor);
 
     /*
-     * Present straight into the Android ANativeWindow when one is available.
-     * This keeps the frame on the GPU the whole way: no AHardwareBuffer
-     * round-trip, no per-frame EGLImage churn and no second full-screen
-     * composition pass on the Java side. It requires that nothing else has
-     * an EGL connection to the same Surface, which is why the Java view
-     * leaves its own renderer unstarted for this path.
+     * Present straight into the Android ANativeWindow. This keeps the frame
+     * on the GPU the whole way: no AHardwareBuffer round-trip and no second
+     * full-screen composition pass on the Java side. It requires that nothing
+     * else has an EGL connection to the same Surface, which is why the Java
+     * view leaves its own renderer unstarted for this path.
      */
-    if (!api)
-        weston_log("winfusion: direct-window unavailable: no host API\n");
-    else if (!api->window)
-        weston_log("winfusion: direct-window unavailable: no Android window\n");
-    else if (winfusion_output_enable_gl_window(output) == 0)
+    if (api && api->window && winfusion_output_enable_gl_window(output) == 0)
         return 0;
 
-    /* Offscreen fallback for when there is no usable window. */
-    if (winfusion_output_enable_gl_ahb(output) == 0)
-        return 0;
-
-    weston_log("Failed to enable any GL present path\n");
+    weston_log("Failed to enable GL window present path\n");
     return -1;
 }
 
@@ -1015,6 +785,7 @@ static int winfusion_output_disable(struct weston_output *output_base)
         wl_event_source_remove(output->finish_frame_timer);
         output->finish_frame_timer = NULL;
     }
+
     switch (backend->compositor->renderer->type) {
         case WESTON_RENDERER_GL:
             winfusion_output_disable_gl(output);
@@ -1049,9 +820,7 @@ static void winfusion_output_disable_gl(struct winfusion_output *output)
     struct weston_winfusion_backend_api *api =
             get_winfusion_backend_api(compositor);
 
-    winfusion_output_release_gl_ahb(output);
     output->gl_use_window = false;
-    output->repaint_retry = false;
     if (api)
         api->direct_present = false;
     renderer->gl->output_destroy(&output->base);
@@ -1060,14 +829,15 @@ static void winfusion_output_disable_gl(struct winfusion_output *output)
 /*
  * Swap the Android ANativeWindow without tearing down the Weston output.
  *
- * The AHB present paths (pixman, GL GPU-direct, GL readback) never render into
- * the ANativeWindow; it is only a lifecycle token, so the output state, shell
- * state and AHB slot pool are kept intact and only the window pointer is
- * exchanged. The direct-present path binds an EGLSurface to the window, so its
- * renderer output state has to be rebuilt against the new window.
+ * The pixman path never renders into the ANativeWindow; it is only a
+ * lifecycle token, so the output state, shell state and AHB slot pool are
+ * kept intact and only the window pointer is exchanged. The GL direct-window
+ * path binds an EGLSurface to the window, so its renderer output state has
+ * to be rebuilt against the new window.
  *
- * Ownership of `window` transfers to the backend on success; the caller must
- * not release it afterwards. The previous window, if any, is released here.
+ * Ownership of the new window transfers to the backend on success; the
+ * caller must not release it afterwards. The previous window, if any, is
+ * released here.
  */
 static bool
 winfusion_output_set_window(const struct weston_backend *backend_base,
@@ -1095,10 +865,8 @@ winfusion_output_set_window(const struct weston_backend *backend_base,
 
     if (window == NULL) {
         /* Surface went away: pause presenting but keep the output, shell and
-         * AHB slot pool alive. For the direct-present path the EGLSurface
-         * references the dead window, so drop its renderer state in place
-         * (keeping gl_use_window set as the mode) and stop the repaint loop
-         * until a new window arrives. */
+         * AHB slot pool alive. For the direct-window path the EGLSurface
+         * references the dead window, so drop its renderer state in place. */
         if (output->gl_use_window) {
             renderer = backend->compositor->renderer;
             if (output->base.renderer_state)
@@ -1119,18 +887,14 @@ winfusion_output_set_window(const struct weston_backend *backend_base,
         /* Recreate the EGLSurface against the new window in place, without
          * disabling the output (which would notify clients and shell of a
          * hot-unplug). Clear the flag first so that, if the window path can
-         * no longer be set up and we fall back to AHB, gl_use_window does not
-         * stay stale. */
+         * no longer be set up, gl_use_window does not stay stale. */
         renderer = backend->compositor->renderer;
         if (output->base.renderer_state)
             renderer->gl->output_destroy(&output->base);
         output->gl_use_window = false;
-        if (winfusion_output_enable_gl_window(output) != 0 &&
-            winfusion_output_enable_gl_ahb(output) != 0) {
+        if (winfusion_output_enable_gl_window(output) != 0) {
             output->surface_absent = true;
             ret = false;
-            weston_log("winfusion-backend: no present path for the new "
-                       "Surface; presenting stays paused\n");
             goto release_old;
         }
     }
@@ -1178,6 +942,9 @@ winfusion_output_set_size(struct weston_output *output_base, int width, int heig
     weston_output_copy_native_mode(&output->base, &output->mode);
     output->base.native_scale = output->base.current_scale;
 
+    if (api && api->notify_output_set_size)
+        api->notify_output_set_size(api->handle, width, height);
+
     return 0;
 }
 
@@ -1192,210 +959,6 @@ static int winfusion_output_start_repaint_loop(struct weston_output *output_base
     return 0;
 }
 
-static int winfusion_output_repaint_pixman(struct weston_output *output_base)
-{
-    struct winfusion_output *output = to_winfusion_output(output_base);
-    struct weston_compositor *compositor;
-    const struct pixman_renderer_interface *pixman;
-    struct winfusion_ahb_slot *slot = NULL;
-    struct timespec entry;
-    pixman_region32_t damage;
-    bool ready;
-    int producer_fence_fd = -1;
-
-    compositor = output->base.compositor;
-    pixman = compositor->renderer->pixman;
-
-    clock_gettime(CLOCK_MONOTONIC, &entry);
-
-    if (output->surface_absent) {
-        weston_output_arm_frame_timer(output_base,
-                                      output->finish_frame_timer);
-        return 0;
-    }
-
-    for (unsigned int i = 0; i < output->ahb_slot_count; i++) {
-        if (output->ahb_slots[i].state == WINFUSION_AHB_SLOT_FREE) {
-            slot = &output->ahb_slots[i];
-            break;
-        }
-    }
-    if (!slot) {
-        output->stat_pool_stalls++;
-        /* A stall means the compositor has stopped presenting: every slot is
-         * held by a frame the consumer has not released, so there is nothing
-         * to render into and the screen keeps whatever it last showed. That
-         * is a frozen picture with a live compositor and nothing in the log
-         * to say so -- the 1 Hz stat line is written when a frame is
-         * presented, so it stops on the very frame that would have explained
-         * this. Reported once per stall, not once per timer tick. */
-        if (!output->pool_stall_reported) {
-            output->pool_stall_reported = true;
-            weston_log("winfusion-backend: present pool stalled: no free AHB "
-                       "slot (%u slots, %u quarantined); presenting is "
-                       "paused until the consumer releases one\n",
-                       output->ahb_slot_count,
-                       winfusion_output_count_quarantined_slots(output));
-        }
-        output->repaint_retry = true;
-        weston_output_arm_frame_timer(output_base,
-                                      output->finish_frame_timer);
-        return 0;
-    }
-    output->pool_stall_reported = false;
-
-    output->ahb_next_frame_id++;
-    if (!output->ahb_next_frame_id)
-        output->ahb_next_frame_id++;
-    slot->frame_id = output->ahb_next_frame_id;
-    slot->entry = entry;
-    slot->state = WINFUSION_AHB_SLOT_RENDERING;
-
-    pixman_region32_init(&damage);
-
-    weston_output_flush_damage_for_primary_plane(output_base, &damage);
-
-    compositor->renderer->repaint_output(output_base, &damage,
-                                         slot->render_buffer);
-
-    pixman_region32_fini(&damage);
-
-    ready = pixman->renderbuffer_release_image(slot->render_buffer,
-                                               &producer_fence_fd);
-    if (!slot->buffer || !ready) {
-        if (producer_fence_fd >= 0)
-            close(producer_fence_fd);
-        slot->state = WINFUSION_AHB_SLOT_FREE;
-        output_base->full_repaint_needed = true;
-        output->repaint_retry = true;
-        weston_output_arm_frame_timer(output_base,
-                                      output->finish_frame_timer);
-        return 0;
-    }
-
-    winfusion_output_finish_slot_with_acquire_fence(slot, producer_fence_fd);
-
-    return 0;
-}
-
-static void
-winfusion_copy_to_ahb(void *dst, uint32_t dst_stride_px, const uint32_t *src,
-                      uint32_t width, uint32_t height, bool swizzle)
-{
-    uint32_t y, x;
-
-    for (y = 0; y < height; y++) {
-        uint32_t *drow = (uint32_t *) ((uint8_t *) dst +
-                                       (size_t) y * dst_stride_px * 4);
-        const uint32_t *srow = src + (size_t) y * width;
-
-        if (!swizzle) {
-            memcpy(drow, srow, (size_t) width * 4);
-            continue;
-        }
-
-        for (x = 0; x < width; x++) {
-            uint32_t p = srow[x];
-            drow[x] = ((p & 0x00ff0000) >> 16) |
-                      (p & 0x0000ff00) |
-                      ((p & 0x000000ff) << 16) |
-                      (p & 0xff000000);
-        }
-    }
-}
-
-/*
- * Accumulate per-frame timings and emit one line per second.
- *
- * "render" covers repaint_output(), which on the direct-present path also
- * contains the blocking eglSwapBuffers(); "present" is the AHB hand-off to
- * Java; "idle" is the time spent outside repaint, i.e. waiting on the frame
- * timer and on clients. Comparing the three tells us whether the compositor
- * is GPU bound, copy bound, or simply idling because clients are slow.
- */
-static void winfusion_output_account_frame(struct winfusion_output *output,
-                                           const struct timespec *entry,
-                                           const struct timespec *rendered,
-                                           const struct timespec *presented)
-{
-    int64_t elapsed_ns;
-    uint32_t quarantined_slots;
-
-    if (output->stat_prev_present.tv_sec || output->stat_prev_present.tv_nsec)
-        output->stat_idle_ns += (uint64_t)
-                timespec_sub_to_nsec(entry, &output->stat_prev_present);
-    output->stat_prev_present = *presented;
-
-    output->stat_render_ns += (uint64_t) timespec_sub_to_nsec(rendered, entry);
-    output->stat_present_ns += (uint64_t)
-            timespec_sub_to_nsec(presented, rendered);
-    output->stat_frames++;
-
-    if (!output->stat_since.tv_sec && !output->stat_since.tv_nsec)
-        output->stat_since = *entry;
-
-    elapsed_ns = timespec_sub_to_nsec(presented, &output->stat_since);
-    if (elapsed_ns < 1000000000)
-        return;
-
-    quarantined_slots = winfusion_output_count_quarantined_slots(output);
-
-    weston_log("winfusion frames: %.1f fps over %.2fs (%s) "
-               "render %.2f ms, present %.2f ms, gap %.2f ms, "
-               "pool-stalls %u, stale-releases %u, "
-               "consumer-fence-failures %u, quarantined %u\n",
-               output->stat_frames * 1000000000.0 / (double) elapsed_ns,
-               elapsed_ns / 1000000000.0,
-               output->base.compositor->renderer->type ==
-                       WESTON_RENDERER_PIXMAN ? "pixman-ahb" :
-               output->gl_use_window ? "window" :
-               output->gl_use_gpu_direct ? "ahb-direct" : "ahb-readback",
-               output->stat_render_ns / 1000000.0 / output->stat_frames,
-               output->stat_present_ns / 1000000.0 / output->stat_frames,
-               output->stat_idle_ns / 1000000.0 / output->stat_frames,
-               output->stat_pool_stalls, output->stat_stale_releases,
-               output->stat_consumer_fence_failures, quarantined_slots);
-
-    output->stat_since = *presented;
-    output->stat_render_ns = 0;
-    output->stat_present_ns = 0;
-    output->stat_idle_ns = 0;
-    output->stat_frames = 0;
-    output->stat_pool_stalls = 0;
-    output->stat_stale_releases = 0;
-    output->stat_consumer_fence_failures = 0;
-}
-
-static void
-winfusion_output_notify_ahb(struct winfusion_output *output,
-                            AHardwareBuffer *buffer)
-{
-    struct weston_winfusion_backend_api *api =
-            get_winfusion_backend_api(output->base.compositor);
-
-    if (!buffer || !api)
-        return;
-
-    if (api->notify_output_repaint_buffer)
-        api->notify_output_repaint_buffer(api->handle, buffer);
-    else if (api->notify_output_repaint_pixman)
-        api->notify_output_repaint_pixman(api->handle, buffer);
-}
-
-static struct winfusion_ahb_slot *
-winfusion_output_find_ahb_slot(struct winfusion_output *output,
-                               uint32_t buffer_id, uint64_t frame_id)
-{
-    for (unsigned int i = 0; i < output->ahb_slot_count; i++) {
-        struct winfusion_ahb_slot *slot = &output->ahb_slots[i];
-
-        if (slot->buffer_id == buffer_id && slot->frame_id == frame_id &&
-            slot->state != WINFUSION_AHB_SLOT_FREE)
-            return slot;
-    }
-    return NULL;
-}
-
 static void
 winfusion_output_clear_consumer_fence(struct winfusion_ahb_slot *slot)
 {
@@ -1408,20 +971,6 @@ winfusion_output_clear_consumer_fence(struct winfusion_ahb_slot *slot)
     slot->consumer_fence_fd = -1;
     if (fd >= 0)
         close(fd);
-}
-
-static uint32_t
-winfusion_output_count_quarantined_slots(struct winfusion_output *output)
-{
-    uint32_t count = 0;
-
-    for (unsigned int i = 0; i < output->ahb_slot_count; i++) {
-        if (output->ahb_slots[i].state ==
-            WINFUSION_AHB_SLOT_QUARANTINED)
-            count++;
-    }
-
-    return count;
 }
 
 static void
@@ -1441,19 +990,14 @@ winfusion_output_quarantine_slot(struct winfusion_ahb_slot *slot,
                                  int error)
 {
     struct winfusion_output *output = slot->output;
-    bool disable_async = output->ahb_use_async;
 
     winfusion_output_clear_consumer_fence(slot);
     slot->state = WINFUSION_AHB_SLOT_QUARANTINED;
-    output->stat_consumer_fence_failures++;
-    output->ahb_use_async = false;
 
-    if (disable_async) {
-        weston_log("winfusion: consumer fence %s for slot %u "
-                   "(events %#x, errno %d); quarantining slot and "
-                   "disabling async host handoff\n",
-                   reason, slot->buffer_id, event_mask, error);
-    }
+    weston_log("winfusion: consumer fence %s for slot %u "
+               "(events %#x, errno %d); quarantining slot\n",
+               reason, slot->buffer_id, event_mask, error);
+
     if (output->base.enabled)
         weston_output_schedule_repaint(&output->base);
 }
@@ -1483,49 +1027,13 @@ winfusion_output_finish_slot(struct winfusion_ahb_slot *slot)
     struct winfusion_output *output = slot->output;
     struct weston_winfusion_backend_api *api =
             get_winfusion_backend_api(output->base.compositor);
-    struct timespec rendered, presented;
-    bool accepted = false;
 
-    clock_gettime(CLOCK_MONOTONIC, &rendered);
-    if (output->ahb_use_async && api &&
-        api->notify_output_repaint_buffer_native) {
-        slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
-        accepted = api->notify_output_repaint_buffer_native(
-                api->handle, slot->buffer, slot->buffer_id, slot->frame_id,
-                -1);
-        if (accepted) {
-            clock_gettime(CLOCK_MONOTONIC, &presented);
-            winfusion_output_account_frame(output, &slot->entry, &rendered,
-                                           &presented);
-            weston_output_arm_frame_timer(&output->base,
-                                          output->finish_frame_timer);
-            return;
-        }
-        slot->state = WINFUSION_AHB_SLOT_RENDERING;
-    }
-    if (output->ahb_use_async && api &&
-        api->notify_output_repaint_buffer_async) {
-        slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
-        accepted = api->notify_output_repaint_buffer_async(
-                api->handle, slot->buffer, slot->buffer_id, slot->frame_id);
-        if (!accepted && slot->state != WINFUSION_AHB_SLOT_CONSUMER_BUSY)
-            accepted = true;
-        if (!accepted && !slot->backend_owns_buffer) {
-            winfusion_output_notify_ahb(output, slot->buffer);
-            slot->state = WINFUSION_AHB_SLOT_FREE;
-            accepted = true;
-        }
-    } else {
-        winfusion_output_notify_ahb(output, slot->buffer);
-        slot->state = WINFUSION_AHB_SLOT_FREE;
-        accepted = true;
-    }
-    clock_gettime(CLOCK_MONOTONIC, &presented);
-    winfusion_output_account_frame(output, &slot->entry, &rendered,
-                                   &presented);
-
-    if (!accepted)
-        slot->state = WINFUSION_AHB_SLOT_FREE;
+    /* The one and only present path: hand the frame to the host's native
+     * SurfaceControl transaction. The host owns the buffer until it calls
+     * release_output_buffer() with the consumer's release fence. */
+    slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
+    api->notify_output_repaint_buffer_native(
+            api->handle, slot->buffer, slot->buffer_id, slot->frame_id, -1);
 
     /* Pace presentation at the configured refresh rate instead of finishing
      * the frame with WESTON_FINISH_FRAME_TEARING: tearing flags make the
@@ -1543,77 +1051,21 @@ winfusion_output_finish_slot_with_acquire_fence(
     struct winfusion_output *output = slot->output;
     struct weston_winfusion_backend_api *api =
             get_winfusion_backend_api(output->base.compositor);
-    struct wl_event_loop *loop;
-    bool accepted = false;
 
     if (acquire_fence_fd < 0) {
         winfusion_output_finish_slot(slot);
         return;
     }
 
-    if (output->ahb_use_async && api &&
-        api->notify_output_repaint_buffer_native) {
-        struct timespec rendered, presented;
+    /* Hand the acquire fence to the host along with the buffer. The host
+     * accepts responsibility for the frame; the slot stays in
+     * CONSUMER_BUSY until release_output_buffer() returns it. */
+    slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
+    api->notify_output_repaint_buffer_native(
+            api->handle, slot->buffer, slot->buffer_id, slot->frame_id,
+            acquire_fence_fd);
 
-        clock_gettime(CLOCK_MONOTONIC, &rendered);
-        slot->state = WINFUSION_AHB_SLOT_CONSUMER_BUSY;
-        accepted = api->notify_output_repaint_buffer_native(
-                api->handle, slot->buffer, slot->buffer_id, slot->frame_id,
-                acquire_fence_fd);
-        if (accepted) {
-            clock_gettime(CLOCK_MONOTONIC, &presented);
-            winfusion_output_account_frame(output, &slot->entry, &rendered,
-                                           &presented);
-            weston_output_arm_frame_timer(&output->base,
-                                          output->finish_frame_timer);
-            return;
-        }
-        slot->state = WINFUSION_AHB_SLOT_RENDERING;
-    }
-
-    loop = wl_display_get_event_loop(output->base.compositor->wl_display);
-    slot->producer_fence_fd = acquire_fence_fd;
-    slot->producer_fence_source = wl_event_loop_add_fd(
-            loop, acquire_fence_fd, WL_EVENT_READABLE,
-            winfusion_output_producer_fence_handler, slot);
-    if (!slot->producer_fence_source) {
-        short revents;
-        int error;
-
-        if (!winfusion_wait_fence_fd(acquire_fence_fd, &revents, &error)) {
-            close(acquire_fence_fd);
-            slot->producer_fence_fd = -1;
-            slot->state = WINFUSION_AHB_SLOT_QUARANTINED;
-            weston_log("winfusion: producer fence wait failed for slot %u "
-                       "(events %#x, errno %d); quarantining slot\n",
-                       slot->buffer_id, (unsigned int) revents, error);
-            weston_output_arm_frame_timer(&output->base,
-                                          output->finish_frame_timer);
-            return;
-        }
-        close(acquire_fence_fd);
-        slot->producer_fence_fd = -1;
-        winfusion_output_finish_slot(slot);
-    }
-}
-
-static int
-winfusion_output_producer_fence_handler(int fd, uint32_t mask, void *data)
-{
-    struct winfusion_ahb_slot *slot = data;
-
-    assert(fd == slot->producer_fence_fd);
-
-    if (!(mask & WL_EVENT_READABLE))
-        glFinish();
-
-    wl_event_source_remove(slot->producer_fence_source);
-    slot->producer_fence_source = NULL;
-    slot->producer_fence_fd = -1;
-    close(fd);
-
-    winfusion_output_finish_slot(slot);
-    return 0;
+    weston_output_arm_frame_timer(&output->base, output->finish_frame_timer);
 }
 
 static int
@@ -1630,31 +1082,6 @@ winfusion_output_consumer_fence_handler(int fd, uint32_t mask, void *data)
         winfusion_output_quarantine_slot(slot, "event failed", mask, 0);
 
     return 0;
-}
-
-static bool
-winfusion_output_schedule_gl_fence(struct winfusion_output *output,
-                                   struct winfusion_ahb_slot *slot)
-{
-    const struct weston_renderer *renderer =
-            output->base.compositor->renderer;
-    int fd;
-
-    assert(!slot->producer_fence_source);
-    assert(slot->producer_fence_fd < 0);
-
-    if (!slot->buffer)
-        return false;
-
-    if (!renderer->gl->create_fence_fd)
-        return false;
-
-    fd = renderer->gl->create_fence_fd(&output->base);
-    if (fd < 0)
-        return false;
-
-    winfusion_output_finish_slot_with_acquire_fence(slot, fd);
-    return true;
 }
 
 static void
@@ -1704,25 +1131,25 @@ winfusion_release_output_buffer(const struct weston_backend *backend_base,
     return;
 
 stale:
-    if (output)
-        output->stat_stale_releases++;
     if (fence_fd >= 0)
         close(fence_fd);
 }
 
-static int winfusion_output_repaint_gl(struct weston_output *output_base)
+static int winfusion_output_repaint_pixman(struct weston_output *output_base)
 {
     struct winfusion_output *output = to_winfusion_output(output_base);
     struct weston_compositor *compositor;
-    weston_renderbuffer_t render_buffer = NULL;
-    AHardwareBuffer *present_ahb = NULL;
+    const struct pixman_renderer_interface *pixman;
     struct winfusion_ahb_slot *slot = NULL;
-    struct timespec t_entry, t_rendered, t_presented;
+    struct timespec entry;
     pixman_region32_t damage;
+    bool ready;
+    int producer_fence_fd = -1;
 
     compositor = output->base.compositor;
+    pixman = compositor->renderer->pixman;
 
-    clock_gettime(CLOCK_MONOTONIC, &t_entry);
+    clock_gettime(CLOCK_MONOTONIC, &entry);
 
     if (output->surface_absent) {
         weston_output_arm_frame_timer(output_base,
@@ -1730,121 +1157,89 @@ static int winfusion_output_repaint_gl(struct weston_output *output_base)
         return 0;
     }
 
-    if (output->gl_use_ahb && output->gl_use_gpu_direct) {
-        for (unsigned int i = 0; i < output->ahb_slot_count; i++) {
-            if (output->ahb_slots[i].state ==
-                WINFUSION_AHB_SLOT_FREE) {
-                slot = &output->ahb_slots[i];
-                break;
-            }
+    for (unsigned int i = 0; i < output->ahb_slot_count; i++) {
+        if (output->ahb_slots[i].state == WINFUSION_AHB_SLOT_FREE) {
+            slot = &output->ahb_slots[i];
+            break;
         }
-        if (!slot) {
-            output->stat_pool_stalls++;
-            /* See the pixman path: a stall is a frozen screen with no other
-             * trace of it, because the 1 Hz stat line only runs on a frame
-             * that was presented. */
-            if (!output->pool_stall_reported) {
-                output->pool_stall_reported = true;
-                weston_log("winfusion-backend: present pool stalled: no free "
-                           "AHB slot (%u slots, %u quarantined); presenting "
-                           "is paused until the consumer releases one\n",
-                           output->ahb_slot_count,
-                           winfusion_output_count_quarantined_slots(output));
-            }
-            output->repaint_retry = true;
-            weston_output_arm_frame_timer(output_base,
-                                          output->finish_frame_timer);
-            return 0;
-        }
-        output->pool_stall_reported = false;
-
-        output->ahb_next_frame_id++;
-        if (!output->ahb_next_frame_id)
-            output->ahb_next_frame_id++;
-        slot->frame_id = output->ahb_next_frame_id;
-        slot->entry = t_entry;
-        slot->state = WINFUSION_AHB_SLOT_RENDERING;
     }
-
-    pixman_region32_init(&damage);
-    weston_output_flush_damage_for_primary_plane(output_base, &damage);
-
-    if (output->gl_use_window) {
-        /* repaint_output() ends in eglSwapBuffers() on the Android window,
-         * which presents the frame without waiting for vsync. The output
-         * timer below independently paces composition, while Wayland clients
-         * remain free to replace their current mailbox buffer. */
-        compositor->renderer->repaint_output(output_base, &damage, NULL);
-        pixman_region32_fini(&damage);
-        clock_gettime(CLOCK_MONOTONIC, &t_rendered);
-        if (compositor->renderer->gl->output_swap_interval_zero(output_base))
-            weston_output_arm_frame_timer(output_base,
-                                          output->finish_frame_timer);
-        else
-            wl_event_source_timer_update(output->finish_frame_timer, 1);
-        winfusion_output_account_frame(output, &t_entry, &t_rendered,
-                                       &t_rendered);
+    if (!slot) {
+        /* A stall means the compositor has stopped presenting: every slot is
+         * held by a frame the consumer has not released. Presenting is
+         * paused until the consumer releases one. Reported once per stall
+         * episode, not once per timer tick. */
+        if (!output->pool_stall_reported) {
+            output->pool_stall_reported = true;
+            weston_log("winfusion-backend: present pool stalled: no free AHB "
+                       "slot (%u slots); presenting is paused until the "
+                       "consumer releases one\n", output->ahb_slot_count);
+        }
+        output->repaint_retry = true;
+        weston_output_arm_frame_timer(output_base,
+                                      output->finish_frame_timer);
         return 0;
     }
+    output->pool_stall_reported = false;
 
-    if (output->gl_use_ahb && output->gl_use_gpu_direct) {
-        render_buffer = slot->render_buffer;
-        compositor->renderer->repaint_output(output_base, &damage,
-                                             render_buffer);
-        present_ahb = slot->buffer;
-        output->render_buffer = render_buffer;
-    } else if (output->gl_use_ahb && output->render_buffer &&
-               output->gl_read_pixels) {
-        render_buffer = output->render_buffer;
-        compositor->renderer->repaint_output(output_base, &damage,
-                                             render_buffer);
-        {
-            void *dst = NULL;
-            int ret = AHardwareBuffer_lock(
-                    output->gl_readback_ahb,
-                    AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
-                    -1, NULL, &dst);
-            if (!ret && dst) {
-                winfusion_copy_to_ahb(
-                        dst, output->gl_ahb_stride,
-                        output->gl_read_pixels,
-                        (uint32_t) output->base.current_mode->width,
-                        (uint32_t) output->base.current_mode->height,
-                        output->gl_readback_swizzle);
-                AHardwareBuffer_unlock(output->gl_readback_ahb, NULL);
-                present_ahb = output->gl_readback_ahb;
-            }
-        }
-    } else {
-        compositor->renderer->repaint_output(output_base, &damage, NULL);
-    }
+    output->ahb_next_frame_id++;
+    if (!output->ahb_next_frame_id)
+        output->ahb_next_frame_id++;
+    slot->frame_id = output->ahb_next_frame_id;
+    slot->entry = entry;
+    slot->state = WINFUSION_AHB_SLOT_RENDERING;
+
+    pixman_region32_init(&damage);
+
+    weston_output_flush_damage_for_primary_plane(output_base, &damage);
+
+    compositor->renderer->repaint_output(output_base, &damage,
+                                         slot->render_buffer);
 
     pixman_region32_fini(&damage);
 
-    if (output->gl_use_gpu_direct &&
-        winfusion_output_schedule_gl_fence(output, slot))
-        return 0;
-
-    if (output->gl_use_gpu_direct) {
-        if (!output->gl_fence_warned) {
-            weston_log("GPU-direct AHB native fence unavailable; "
-                       "falling back to blocking glFinish()\n");
-            output->gl_fence_warned = true;
-        }
-        glFinish();
-        winfusion_output_finish_slot(slot);
+    ready = pixman->renderbuffer_release_image(slot->render_buffer,
+                                               &producer_fence_fd);
+    if (!slot->buffer || !ready) {
+        if (producer_fence_fd >= 0)
+            close(producer_fence_fd);
+        slot->state = WINFUSION_AHB_SLOT_FREE;
+        output_base->full_repaint_needed = true;
+        output->repaint_retry = true;
+        weston_output_arm_frame_timer(output_base,
+                                      output->finish_frame_timer);
         return 0;
     }
 
-    clock_gettime(CLOCK_MONOTONIC, &t_rendered);
+    winfusion_output_finish_slot_with_acquire_fence(slot, producer_fence_fd);
+
+    return 0;
+}
+
+static int winfusion_output_repaint_gl(struct weston_output *output_base)
+{
+    struct winfusion_output *output = to_winfusion_output(output_base);
+    struct weston_compositor *compositor;
+    pixman_region32_t damage;
+
+    compositor = output->base.compositor;
+
+    if (output->surface_absent) {
+        weston_output_arm_frame_timer(output_base,
+                                      output->finish_frame_timer);
+        return 0;
+    }
+
+    pixman_region32_init(&damage);
+
+    weston_output_flush_damage_for_primary_plane(output_base, &damage);
+
+    /* repaint_output() ends in eglSwapBuffers() on the Android window, which
+     * presents the frame. The output timer paces composition. */
+    compositor->renderer->repaint_output(output_base, &damage, NULL);
+
+    pixman_region32_fini(&damage);
 
     weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
-
-    winfusion_output_notify_ahb(output, present_ahb);
-
-    clock_gettime(CLOCK_MONOTONIC, &t_presented);
-    winfusion_output_account_frame(output, &t_entry, &t_rendered, &t_presented);
-
     return 0;
 }
 
@@ -1976,18 +1371,9 @@ void winfusion_input_keyboard(const struct weston_backend *backend_base,
     struct weston_key_event event;
     struct timespec ts;
 
-    weston_compositor_get_time(&ts);
-
-    /* The input entry points of this backend -- touch, keyboard, pointer,
-     * button and axis, all defined in this file -- are the only place where
-     * what the Android side sends becomes an event on the seat. Everything
-     * that decides whether a client sees it happens after this (the shell's
-     * focus rules, the pointer's focus), so a report of "the game does not
-     * respond to the mouse or the keyboard at all" has to start here:
-     * whether the event arrives at all, and as what. Printed for every one
-     * of them except motion, which arrives per frame and would drown the
-     * log. */
     weston_log("winfusion-input: key code=%d state=%d\n", keyCode, keyState);
+
+    weston_compositor_get_time(&ts);
 
     weston_key_event_init(&event, &ts, &backend->winfusion_seat,
                           keyCode, keyState, STATE_UPDATE_AUTOMATIC);
@@ -2026,28 +1412,20 @@ void winfusion_input_pointer(const struct weston_backend *backend_base,
 /* Give the pointer a position, so that a click which arrives before any
  * motion still has somewhere to land.
  *
- * weston throws a button away when the pointer has no focus resource
- * (weston_pointer_send_button(), libweston/input.c:730), and the focus only
- * ever comes from a motion. That makes a click with no motion in front of it
- * a click that is discarded before any client sees it, and there are two
- * ordinary ways to get one: a tap on the on-screen touchpad is a press and a
- * release with nothing in between (the finger did not move, so there was
- * nothing to send), and the first click after the compositor started has no
- * motion in front of it either. Both were reported as "the click does
- * nothing, not even a selection", with a taskbar that cannot be clicked and
- * a title bar whose buttons and right-click menu are all dead.
- *
- * Placing the pointer is the backend's job rather than the client's: a click
- * has to mean something. The position used is the one weston already believes
- * the pointer is at (pointer->pos, which is where a relative device would
- * have started from) -- this does not invent a place, it only makes the
- * pending button and the pointer agree.
+ * weston throws a button away when the pointer has no focus resource, and the
+ * focus only ever comes from a motion. That makes a click with no motion in
+ * front of it a click that is discarded before any client sees it: a tap on
+ * the on-screen touchpad, and the first click after the compositor started.
+ * The position used is the one weston already believes the pointer is at --
+ * this does not invent a place, it only makes the pending button and the
+ * pointer agree.
  */
 static void
 winfusion_input_place_pointer(struct winfusion_backend *backend,
                               struct timespec *ts)
 {
-    struct weston_pointer *pointer = weston_seat_get_pointer(&backend->winfusion_seat);
+    struct weston_pointer *pointer =
+            weston_seat_get_pointer(&backend->winfusion_seat);
     struct weston_pointer_motion_event motion;
     struct weston_coord_global pos;
     struct weston_coord rel;
@@ -2115,18 +1493,6 @@ static void config_init_to_defaults(struct weston_winfusion_backend_config *conf
 static int finish_frame_handler(void *data)
 {
     struct winfusion_output *output = data;
-
-    if (output->gl_use_window && !output->surface_absent &&
-        !output->base.compositor->renderer->gl->output_swap_interval_zero(
-                &output->base)) {
-        struct timespec now;
-
-        weston_compositor_read_presentation_clock(output->base.compositor,
-                                                  &now);
-        weston_output_finish_frame(&output->base, &now,
-                                   WESTON_FINISH_FRAME_TEARING);
-        return 1;
-    }
 
     weston_output_finish_frame_from_timer(&output->base);
     if (output->repaint_retry) {

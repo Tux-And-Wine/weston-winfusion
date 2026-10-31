@@ -38,10 +38,6 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 
-#ifdef __ANDROID__
-#include <android/hardware_buffer.h>
-#endif
-
 #else
 
 typedef int EGLint;
@@ -89,12 +85,6 @@ struct gl_renderer_output_options {
 	const struct pixel_format_info **formats;
 	/** The \c formats array length */
 	unsigned formats_count;
-	/** Request eglSwapInterval(0) on the window surface.
-	 *
-	 * Backends that already pace their own repaint loop can set this to
-	 * stop the swap from blocking on vsync. Leaving it false keeps the EGL
-	 * default interval of 1. */
-	bool swap_interval_zero;
 };
 
 struct gl_renderer_fbo_options {
@@ -163,10 +153,6 @@ struct gl_renderer_interface {
 	int (*output_window_create)(struct weston_output *output,
 				    const struct gl_renderer_output_options *options);
 
-	bool (*output_swap_interval_zero)(struct weston_output *output);
-
-	const char *(*get_drm_device)(struct weston_compositor *compositor);
-
 	/**
 	 * Query rendering formats supported by EGL on GBM platform
 	 *
@@ -204,17 +190,4 @@ struct gl_renderer_interface {
 	 * EGL_ANDROID_native_fence_sync extension.
 	 */
 	int (*create_fence_fd)(struct weston_output *output);
-
-#ifdef __ANDROID__
-	/**
-	 * Create a renderbuffer that uses an AHardwareBuffer as the color
-	 * attachment via an EGLImage, so GL renders directly into the buffer
-	 * without glReadPixels. The AHardwareBuffer is not owned by the
-	 * renderer; the caller must keep it alive until the renderbuffer is
-	 * destroyed.
-	 */
-	weston_renderbuffer_t
-	(*create_ahb_renderbuffer)(struct weston_output *output,
-				   AHardwareBuffer *ahb);
-#endif
 };

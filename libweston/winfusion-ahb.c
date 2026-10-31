@@ -1,10 +1,12 @@
 /*
  * Zero-copy client buffers backed by AHardwareBuffer.
  *
- * The compositor allocates a real gralloc-backed AHardwareBuffer, writes its
- * handle into the socket supplied by the client, and exposes it as a wl_buffer;
- * the GL renderer imports it as an EGLImage (EGL_ANDROID_image_native_buffer)
- * so compositing samples the very buffer the client rendered into.
+ * The Android-side producer (the Vulkan driver) allocates a real
+ * gralloc-backed AHardwareBuffer and serializes its handle into a socketpair,
+ * preceded by a layout header; the client relays the peer end of the socket.
+ * This side recovers the handle, exposes the buffer as a wl_buffer, and the
+ * GL renderer imports it as an EGLImage (EGL_ANDROID_image_native_buffer) so
+ * compositing samples the very buffer the producer rendered into.
  */
 
 #include "config.h"
@@ -53,25 +55,6 @@ struct winfusion_ahb_socket_header {
 	uint64_t size;
 	uint64_t modifier;
 };
-
-static bool
-write_full(int fd, const void *data, size_t size)
-{
-	const uint8_t *p = data;
-
-	while (size > 0) {
-		ssize_t ret = write(fd, p, size);
-		if (ret < 0) {
-			if (errno == EINTR)
-				continue;
-			return false;
-		}
-		p += ret;
-		size -= ret;
-	}
-
-	return true;
-}
 
 /*
  * Dual of write_full(): the producer may write the header in several chunks,
@@ -209,122 +192,6 @@ static const struct wl_buffer_interface winfusion_ahb_buffer_implementation = {
 	winfusion_ahb_wl_buffer_destroy
 };
 
-static void
-winfusion_ahb_create_buffer(struct wl_client *client,
-			    struct wl_resource *resource,
-			    uint32_t buffer_id,
-			    int32_t width,
-			    int32_t height,
-			    uint32_t format,
-			    int32_t socket_fd)
-{
-	struct winfusion_ahb_state *state =
-		wl_resource_get_user_data(resource);
-	struct winfusion_ahb_buffer *buffer;
-	AHardwareBuffer_Desc desc = { 0 };
-	struct winfusion_ahb_socket_header header;
-	uint32_t ahb_format;
-	uint64_t modifier;
-	uint64_t allocation_size;
-	int ret;
-
-	if (width < 1 || height < 1) {
-		wl_resource_post_error(resource, 0,
-			"invalid width %d or height %d", width, height);
-		goto out_close;
-	}
-
-	buffer = zalloc(sizeof *buffer);
-	if (!buffer) {
-		wl_resource_post_no_memory(resource);
-		goto out_close;
-	}
-
-	buffer->compositor = state->compositor;
-
-	if (!winfusion_ahb_format_from_drm(format, &ahb_format)) {
-		wl_resource_post_error(resource, 0,
-			"unsupported DRM format 0x%x", format);
-		free(buffer);
-		goto out_close;
-	}
-
-	desc.width = width;
-	desc.height = height;
-	desc.layers = 1;
-	desc.format = ahb_format;
-	desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
-		     AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
-
-	ret = AHardwareBuffer_allocate(&desc, &buffer->ahb);
-	if (ret != 0 || !buffer->ahb) {
-		wl_resource_post_no_memory(resource);
-		free(buffer);
-		goto out_close;
-	}
-
-	AHardwareBuffer_describe(buffer->ahb, &desc);
-	if (!winfusion_ahb_get_layout(buffer->ahb, &allocation_size,
-				       &modifier)) {
-		wl_resource_post_error(resource, 0,
-			"failed to inspect AHardwareBuffer layout");
-		goto out_release;
-	}
-
-	buffer->width = desc.width;
-	buffer->height = desc.height;
-	buffer->stride = desc.stride * 4;
-	buffer->format = format;
-
-	if (buffer->width != width || buffer->height != height ||
-	    buffer->format != format) {
-		wl_resource_post_error(resource, 0,
-			"buffer geometry mismatch: client asked %dx%d, "
-			"buffer is %dx%d",
-			width, height, buffer->width, buffer->height);
-		goto out_release;
-	}
-
-	header = (struct winfusion_ahb_socket_header) {
-		.magic = WINFUSION_AHB_SOCKET_MAGIC,
-		.version = 2,
-		.width = buffer->width,
-		.height = buffer->height,
-		.format = buffer->format,
-		.stride = buffer->stride,
-		.size = allocation_size,
-		.modifier = modifier,
-	};
-
-	if (!write_full(socket_fd, &header, sizeof header) ||
-	    AHardwareBuffer_sendHandleToUnixSocket(buffer->ahb, socket_fd) != 0) {
-		wl_resource_post_error(resource, 0,
-			"failed to export AHardwareBuffer");
-		goto out_release;
-	}
-
-	buffer->buffer_resource = wl_resource_create(client,
-						     &wl_buffer_interface,
-						     1, buffer_id);
-	if (!buffer->buffer_resource) {
-		wl_resource_post_no_memory(resource);
-		goto out_release;
-	}
-
-	wl_resource_set_implementation(buffer->buffer_resource,
-				       &winfusion_ahb_buffer_implementation,
-				       buffer,
-				       destroy_winfusion_ahb_wl_buffer);
-
-	close(socket_fd);
-	return;
-
-out_release:
-	winfusion_ahb_buffer_destroy(buffer);
-out_close:
-	close(socket_fd);
-}
-
 /*
  * The request travels client to compositor, but the client is not the writer of
  * socket_fd: an Android-side producer allocated the buffer, wrote the header
@@ -368,7 +235,7 @@ winfusion_ahb_import_buffer(struct wl_client *client,
 		goto out_close;
 	}
 
-	if (header.magic != WINFUSION_AHB_SOCKET_MAGIC || header.version != 2 ||
+	if (header.magic != WINFUSION_AHB_SOCKET_MAGIC || header.version != 1 ||
 	    header.stride == 0 || header.size == 0 ||
 	    (header.modifier != DRM_FORMAT_MOD_LINEAR &&
 	     header.modifier != WINFUSION_AHB_QCOM_COMPRESSED)) {
@@ -459,7 +326,6 @@ out_close:
 
 static const struct zwp_winfusion_buffer_v1_interface
 winfusion_buffer_implementation = {
-	winfusion_ahb_create_buffer,
 	winfusion_ahb_import_buffer,
 };
 
@@ -519,7 +385,7 @@ winfusion_ahb_setup(struct weston_compositor *compositor)
 	state->compositor = compositor;
 
 	if (!wl_global_create(compositor->wl_display,
-			      &zwp_winfusion_buffer_v1_interface, 2,
+			      &zwp_winfusion_buffer_v1_interface, 1,
 			      state, bind_winfusion_buffer)) {
 		free(state);
 		return -1;

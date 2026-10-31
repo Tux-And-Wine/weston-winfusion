@@ -29,7 +29,6 @@ generated_protocols = [
 	[ 'ivi-application', 'internal' ],
 	[ 'ivi-hmi-controller', 'internal' ],
 	[ 'linux-dmabuf', 'unstable', 'v1' ],
-	[ 'linux-drm-syncobj', 'staging', 'v1' ],
 	[ 'linux-explicit-synchronization', 'unstable', 'v1' ],
 	[ 'presentation-time', 'stable' ],
 	[ 'pointer-constraints', 'unstable', 'v1' ],

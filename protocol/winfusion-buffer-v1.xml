@@ -25,56 +25,31 @@
 
   <description summary="zero-copy AHardwareBuffer buffers for WinFusion">
     WinFusion private protocol for sharing AHardwareBuffers with the
-    compositor. A buffer is always transferred as a serialized
-    AHardwareBuffer handle written to a unix socket, preceded by a small
-    layout header. Both allocation directions are supported:
+    compositor. A buffer is transferred as a serialized AHardwareBuffer
+    handle written to a unix socket, preceded by a small layout header.
 
-    - create_buffer: the compositor allocates the AHardwareBuffer, reports its
-      modifier and plane layout, then writes the header and serialized handle
-      into the socket supplied by the client.
+    The producer (an Android-side renderer) allocates the AHardwareBuffer,
+    writes the layout header followed by the serialized handle
+    (AHardwareBuffer_sendHandleToUnixSocket) into one end of a socketpair,
+    and the client relays the peer end to the compositor, which deserializes
+    the handle. The client process itself never parses or reconstructs the
+    handle, so it needs no Android private libraries.
 
-    - import_buffer (since version 2): an Android-side process allocates the
-      AHardwareBuffer, writes the same version 2 layout header and serialized
-      handle into a socketpair, and the client relays the peer end to the
-      compositor.
-
-    In both directions the compositor imports the AHardwareBuffer as an
-    EGLImage, while the client can consume or forward the handle without
-    loading Android private libraries.
+    The compositor imports the buffer as an EGLImage, so compositing samples
+    the very allocation the producer rendered into, with no copy.
 
     This is the Android equivalent of zwp_linux_dmabuf_v1: it exists because
     Android EGL does not expose EGL_EXT_image_dma_buf_import.
   </description>
 
-  <interface name="zwp_winfusion_buffer_v1" version="2">
+  <interface name="zwp_winfusion_buffer_v1" version="1">
     <description summary="create zero-copy AHardwareBuffer wl_buffers">
       This global provides a way to create wl_buffer objects backed by
-      AHardwareBuffers shared through a socket, either allocated by the
-      compositor (create_buffer) or by an Android-side producer
-      (import_buffer).
+      AHardwareBuffers shared through a socket. The producer allocates the
+      buffer and the client relays its serialized handle with import_buffer.
     </description>
 
-    <request name="create_buffer">
-      <description summary="create a buffer backed by an AHardwareBuffer">
-        Creates a wl_buffer backed by an AHardwareBuffer.
-
-        The compositor allocates an AHardwareBuffer compatible with the
-        requested geometry and format, then writes a small layout header and
-        its modifier layout header and serialized AHardwareBuffer handle to
-        socket_fd. The client imports the backing dma-buf with the reported
-        modifier and pitch.
-
-        The format argument is the DRM fourcc of the buffer contents as read
-        by the compositor.
-      </description>
-      <arg name="id" type="new_id" interface="wl_buffer"/>
-      <arg name="width" type="int"/>
-      <arg name="height" type="int"/>
-      <arg name="format" type="uint"/>
-      <arg name="socket_fd" type="fd" summary="socket used for the server reply"/>
-    </request>
-
-    <request name="import_buffer" since="2">
+    <request name="import_buffer" since="1">
       <description summary="import a buffer backed by an externally allocated AHardwareBuffer">
         Creates a wl_buffer from an AHardwareBuffer that was allocated
         outside of the compositor.
