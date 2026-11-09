@@ -3126,9 +3126,9 @@ weston_buffer_from_resource(struct weston_compositor *ec,
 		buffer->stride = ahb->stride;
 		buffer->buffer_origin = ORIGIN_TOP_LEFT;
 		buffer->pixel_format = pixel_format_get_info(ahb->format);
-		/* The actual layout is defined by the AHardwareBuffer; the
-		 * linear modifier is only a placeholder for reporting. */
-		buffer->format_modifier = DRM_FORMAT_MOD_LINEAR;
+		/* 布局由 AHardwareBuffer 决定（可能是 UBWC），如实上报：
+		 * GL 渲染器按 EGLImage 采样，不依赖这个字段，但不能对它撒谎。 */
+		buffer->format_modifier = ahb->modifier;
 
 		if (!buffer->pixel_format ||
 		    buffer->pixel_format->hide_from_clients)
@@ -3172,16 +3172,16 @@ fail:
 	return NULL;
 }
 
-/* winfusion: every buffer release this compositor ever sends goes through the
- * single wl_buffer_send_release() call below. Count them, so one log can answer
- * "did the client get its images back" -- a Vulkan client blocked in
- * vkAcquireNextImageKHR (Mesa's wayland WSI clears image->busy only in
- * buffer_handle_release(), i.e. on wl_buffer.release) can be unblocked by
- * nothing else.
- * File-scope because struct weston_buffer has no back pointer to the
- * compositor. See wine-virtual-desktop-audit.md §三十二. */
-static uint64_t diag_buffer_release_count;
-static struct weston_log_pacer diag_buffer_release_pacer;
+/* winfusion: 本合成器发出的每一次 wl_buffer.release 都只经过下面那一处
+ * wl_buffer_send_release()。这条事件是客户端唯一的解锁通道：Vulkan 客户端
+ * 卡在 vkAcquireNextImageKHR 里时，只有收到 release 才会把 image 标回空闲
+ * （mesa 的 wayland WSI 在 buffer_handle_release() 里清 image->busy），
+ * 别处没有任何东西能唤醒它。
+ *
+ * 这里以前每发一次 release 就打一行日志做统计，实测在 500 fps 的客户端上
+ * 变成每秒上千次写盘（日志落在 /sdcard，Android 的 sdcard 是 FUSE，每次
+ * write 都要跨进程），把合成器主线程拖住，反过来又让 buffer 还得更慢。
+ * 所以计数和打印都去掉了，需要时在本文件里临时加回来。 */
 
 WL_EXPORT void
 weston_buffer_reference(struct weston_buffer_reference *ref,
@@ -3222,29 +3222,36 @@ weston_buffer_reference(struct weston_buffer_reference *ref,
 		    old_ref.buffer->resource) {
 			assert(wl_resource_get_client(old_ref.buffer->resource));
 
-			diag_buffer_release_count++;
-			/* winfusion: this is the one compositor->client
-			 * unblocking channel that has no "is it parked?"
-			 * counterpart -- a client waiting for its image back
-			 * is indistinguishable from a client that has simply
-			 * stopped. Pacing it at 10/1000 drowns a single
-			 * client's releases in the other clients' traffic
-			 * (three wine clients share this connection set), so
-			 * the budget is raised to make one client's release
-			 * stream readable end to end. Diagnostics build only;
-			 * expect a few hundred lines per second. */
-			weston_log_paced(&diag_buffer_release_pacer, 1000, 1000,
-					 "buffer release sent: buffer %p "
-					 "client %p (total %llu)\n",
-					 (void *)old_ref.buffer,
-					 (void *)wl_resource_get_client(old_ref.buffer->resource),
-					 (unsigned long long)diag_buffer_release_count);
-
 			wl_buffer_send_release(old_ref.buffer->resource);
 		}
 	} else if (old_ref.type == BUFFER_WILL_NOT_BE_ACCESSED) {
 		assert(old_ref.buffer->passive_count > 0);
 		old_ref.buffer->passive_count--;
+
+		/* winfusion: 这里不要补发 release。
+		 *
+		 * 看起来"被后来的一次 attach 顶掉、没来得及 commit 的缓冲"
+		 * 会永远收不到 release，于是池子枯竭。实际上不会：
+		 *
+		 *   - 每次 commit 都会在 weston_surface_apply_state() 末尾
+		 *     把 pending 的引用清掉，所以 pending 上的 passive 引用
+		 *     活不过一个 commit；
+		 *   - commit 若被推迟进事务队列，weston_surface_state_merge_from()
+		 *     会先给事务加一个 MAY 引用再清空 pending，引用是搬过去
+		 *     而不是丢掉。
+		 *
+		 * 更要紧的是，在这里发 release 会把正常路径弄成发两次。
+		 * output_accumulate_damage() 每次 repaint 后都把
+		 * surface->buffer_ref 从 MAY 降级成 WILL_NOT_BE_ACCESSED，
+		 * 降级时 busy_count 减到 0，上游已经把 release 发出去了；
+		 * 下一次 commit 换成另一张图时，这个已降级的旧引用又被丢掉，
+		 * passive_count 归零，判据在这里成立 —— 同一张图于是收到第二
+		 * 个 release。客户端刚重新 acquire 的图会被标回空闲，两帧内容
+		 * 撞进同一块 AHB。
+		 *
+		 * 合成器侧的 release 频率本来就是一 repaint 一次，改不动；
+		 * 客户端按 900 fps 提交、池子只有 4 张图时必然出现"没有空闲图
+		 * 就复用"，那是"不垂直同步"换来的代价，不是泄漏。 */
 	} else {
 		assert(!"unknown buffer ref type");
 	}

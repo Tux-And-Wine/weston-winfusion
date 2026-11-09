@@ -4189,7 +4189,7 @@ import_ahb(struct gl_renderer *gr, struct winfusion_ahb_buffer *ahb)
 	PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC get_native_client_buffer;
 	EGLClientBuffer client_buffer;
 	EGLImageKHR image;
-	const GLint swizzles[] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
+	GLint swizzles[] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
 	const char *egl_ext;
 
 	if (!gr->create_image || !gr->destroy_image ||
@@ -4210,8 +4210,16 @@ import_ahb(struct gl_renderer *gr, struct winfusion_ahb_buffer *ahb)
 		return NULL;
 
 	client_buffer = get_native_client_buffer(ahb->ahb);
-	if (!client_buffer)
+	if (!client_buffer) {
+		/* 这里必须留下痕迹：eglGetNativeClientBufferANDROID() 只在分配
+		 * 不具备采样资格时返回 NULL（AHB 没带 GPU_SAMPLED_IMAGE 位，或
+		 * 格式不支持采样），而失败后整块 surface 会一直显示为黑，别无
+		 * 线索。 */
+		weston_log("AHardwareBuffer is not usable as a client buffer "
+			   "(format 0x%x %dx%d), the surface will stay black\n",
+			   ahb->format, ahb->width, ahb->height);
 		return NULL;
+	}
 
 	image = gr->create_image(gr->egl_display, EGL_NO_CONTEXT,
 				 EGL_NATIVE_BUFFER_ANDROID, client_buffer,
@@ -4234,6 +4242,15 @@ import_ahb(struct gl_renderer *gr, struct winfusion_ahb_buffer *ahb)
 	gb->num_images = 1;
 	gb->images[0] = image;
 	gb->shader_variant = SHADER_VARIANT_RGBA;
+	/*
+	 * EGLImage 只接句柄，没有 modifier/格式通道，采样按 AHB 实际格式
+	 * （R8G8B8A8）读；而生产侧若按 B8G8R8A8 写字节，通道 0 里放的是蓝。
+	 * swap_red_blue 在导入时按两个 fourcc 的对应关系算好，同格式时是 false。
+	 */
+	if (ahb->swap_red_blue) {
+		swizzles[0] = GL_BLUE;
+		swizzles[2] = GL_RED;
+	}
 	ARRAY_COPY(gb->texture_format[0].swizzles.array, swizzles);
 
 	return gb;
