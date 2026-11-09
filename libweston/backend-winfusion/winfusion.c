@@ -107,6 +107,14 @@ struct winfusion_backend {
     int refresh;
     struct winfusion_output *output;
     uint32_t next_buffer_id;
+
+    /* Whether winfusion_input_pointer() has ever moved this pointer. Until it
+     * has, pointer->pos is the zero the compositor starts with, which is the
+     * output's top-left corner and says nothing about where the mouse is.
+     * Placing a click there would put the button on whatever happens to be in
+     * that corner and leave the client with a pointer position nobody chose,
+     * so placement waits for the first real motion. */
+    bool pointer_position_known;
 };
 
 struct winfusion_head {
@@ -140,8 +148,18 @@ struct winfusion_output {
     bool surface_absent;
 };
 
+/*
+ * Every format the AHardwareBuffer import path can carry must be advertised
+ * here, or a client that builds its swapchain on one of them gets a buffer the
+ * compositor accepts and then cannot composite. The import path converts all
+ * four of these to a pixel format; this list is the other half of that
+ * promise.
+ */
 static const uint32_t winfusion_pixel_formats[] = {
-        DRM_FORMAT_XBGR8888
+        DRM_FORMAT_XBGR8888,
+        DRM_FORMAT_ABGR8888,
+        DRM_FORMAT_XRGB8888,
+        DRM_FORMAT_ARGB8888,
 };
 
 // backend func
@@ -1407,6 +1425,10 @@ void winfusion_input_pointer(const struct weston_backend *backend_base,
                                      &pos, &rel, NULL);
     notify_motion(&motionEvent);
     notify_pointer_frame(&backend->winfusion_seat);
+
+    /* From here on pointer->pos is a position a host actually reported, so a
+     * button that arrives before the next motion has somewhere true to land. */
+    backend->pointer_position_known = true;
 }
 
 /* Give the pointer a position, so that a click which arrives before any
@@ -1419,6 +1441,13 @@ void winfusion_input_pointer(const struct weston_backend *backend_base,
  * The position used is the one weston already believes the pointer is at --
  * this does not invent a place, it only makes the pending button and the
  * pointer agree.
+ *
+ * What it must not do is place a position nobody reported. Before the first
+ * motion, pointer->pos is the zero the compositor was allocated with, which is
+ * the output's top-left corner: placing a click there would hand the button to
+ * whatever sits in that corner and, worse, teach the client a pointer position
+ * the host never had. A press is the only event that needs a place; a release
+ * belongs wherever the press was.
  */
 static void
 winfusion_input_place_pointer(struct winfusion_backend *backend,
@@ -1430,6 +1459,9 @@ winfusion_input_place_pointer(struct winfusion_backend *backend,
     struct weston_coord_global pos;
     struct weston_coord rel;
 
+    if (!backend->pointer_position_known)
+        return;
+
     if (weston_pointer_has_focus_resource(pointer))
         return;
 
@@ -1437,7 +1469,7 @@ winfusion_input_place_pointer(struct winfusion_backend *backend,
     rel.x = 0;
     rel.y = 0;
 
-    weston_log("winfusion-input: pointer had no position, placing it at "
+    weston_log("winfusion-input: pointer has no focus yet, placing it at "
                "%d,%d so a click can land\n", (int) pos.c.x, (int) pos.c.y);
 
     weston_pointer_motion_event_init(&motion, ts, &backend->winfusion_seat,
@@ -1459,7 +1491,13 @@ void winfusion_input_button(const struct weston_backend *backend_base,
     weston_log("winfusion-input: button code=%d state=%d\n",
                buttonCode, buttonState);
 
-    winfusion_input_place_pointer(backend, &ts);
+    /* Only a press needs a place to land. Placing on release as well would
+     * inject a motion at a position the pointer has already left, which the
+     * client sees as a fresh enter into whatever surface that position covers
+     * -- the release then belongs to the wrong window, and a drag that ends
+     * across a boundary ends in the wrong client. */
+    if (buttonState == WL_POINTER_BUTTON_STATE_PRESSED)
+        winfusion_input_place_pointer(backend, &ts);
 
     weston_pointer_button_event_init(&event, &ts, &backend->winfusion_seat,
                                      buttonCode, buttonState);
