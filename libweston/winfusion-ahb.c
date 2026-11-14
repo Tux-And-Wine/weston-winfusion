@@ -169,7 +169,7 @@ winfusion_ahb_drm_from_ahb(uint32_t ahb_format)
 {
 	switch (ahb_format) {
 	case AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM:
-		return DRM_FORMAT_ABGR8888;
+		return DRM_FORMAT_XBGR8888;
 	case AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM:
 		return DRM_FORMAT_XBGR8888;
 	case WINFUSION_AHB_BGRA_8888:
