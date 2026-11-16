@@ -34,6 +34,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <ctype.h>
+#include <endian.h>
 #include <float.h>
 #include <assert.h>
 #include <linux/input.h>
@@ -472,7 +473,12 @@ gl_log_paint_node_bbox_and_region(struct gl_renderer *gr, struct weston_paint_no
 static inline const char *
 dump_format(uint32_t format, char out[4])
 {
-#if BYTE_ORDER == BIG_ENDIAN
+	/* 用带下划线的名字：bionic 的 <sys/endian.h> 虽然也提供裸的 BYTE_ORDER /
+	 * BIG_ENDIAN，但那是给老代码留的别名，clang 在 -Wundef 下会把没 include
+	 * 到头文件时的 BYTE_ORDER 当 0 —— 那会让下面这个比较恒成立，小端上把 fourcc
+	 * 反过来打（这是日志里的格式名，反向等于假信息）。__BYTE_ORDER 是 GCC/Clang
+	 * 与 glibc、bionic 都认的那一套，与 pixel-formats.c 里的写法一致。 */
+#if __BYTE_ORDER == __BIG_ENDIAN
 	format = bswap32(format);
 #endif
 	memcpy(out, &format, 4);
@@ -4645,6 +4651,7 @@ gl_renderer_surface_copy_content(struct weston_surface *surface,
 	case WESTON_BUFFER_SHM:
 	case WESTON_BUFFER_DMABUF:
 	case WESTON_BUFFER_RENDERER_OPAQUE:
+	case WESTON_BUFFER_AHB:
 		break;
 	}
 
