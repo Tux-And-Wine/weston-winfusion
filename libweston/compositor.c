@@ -3021,6 +3021,8 @@ weston_buffer_destroy(struct weston_buffer *buffer)
 	assert(buffer->passive_count == 0);
 
 	wl_signal_emit_mutable(&buffer->destroy_signal, buffer);
+	if (buffer->type == WESTON_BUFFER_IMAGE)
+		free(buffer->image.pixels);
 	free(buffer->format_modifier_name);
 	free(buffer);
 }
@@ -3045,6 +3047,10 @@ weston_buffer_destroy_handler(struct wl_listener *listener, void *data)
 		buffer->dmabuf = NULL;
 		break;
 	case WESTON_BUFFER_SOLID:
+		break;
+	case WESTON_BUFFER_IMAGE:
+		/* 合成器自有的像素缓冲不是客户端给的，不会走到这里；列出来只为
+		 * 让编译器在加类型时提醒。 */
 		break;
 	case WESTON_BUFFER_AHB:
 		buffer->ahb = NULL;
@@ -3404,6 +3410,76 @@ weston_buffer_destroy_solid(struct weston_buffer_reference *buffer_ref)
 	assert(buffer_ref->buffer->type == WESTON_BUFFER_SOLID);
 	weston_buffer_reference(buffer_ref, NULL, BUFFER_WILL_NOT_BE_ACCESSED);
 	free(buffer_ref);
+}
+
+WL_EXPORT struct weston_buffer *
+weston_buffer_create_image(struct weston_compositor *compositor,
+			   int width, int height, const uint32_t *pixels)
+{
+	struct weston_buffer *buffer;
+	size_t size;
+
+	if (width <= 0 || height <= 0 || !pixels)
+		return NULL;
+
+	buffer = zalloc(sizeof(*buffer));
+	if (!buffer)
+		return NULL;
+
+	size = (size_t) width * height * sizeof(uint32_t);
+	buffer->image.pixels = malloc(size);
+	if (!buffer->image.pixels) {
+		free(buffer);
+		return NULL;
+	}
+	memcpy(buffer->image.pixels, pixels, size);
+
+	wl_signal_init(&buffer->destroy_signal);
+	buffer->type = WESTON_BUFFER_IMAGE;
+	buffer->width = width;
+	buffer->height = height;
+	buffer->stride = width * (int32_t) sizeof(uint32_t);
+	buffer->buffer_origin = ORIGIN_TOP_LEFT;
+	buffer->pixel_format = pixel_format_get_info_shm(WL_SHM_FORMAT_ARGB8888);
+	buffer->format_modifier = DRM_FORMAT_MOD_LINEAR;
+	buffer->format_modifier_name =
+		pixel_format_get_modifier(buffer->format_modifier);
+
+	/* 走一遍渲染器的 buffer_init：客户端给的缓冲在 weston_buffer_create()
+	 * 里做这件事，我们这份是合成器自己造的，得自己叫一次，否则 GL 渲染器
+	 * 拿不到纹理，attach 时 assert 不过。 */
+	if (compositor->renderer->buffer_init) {
+		compositor->renderer->buffer_init(compositor, buffer);
+		if (!buffer->renderer_private) {
+			weston_buffer_destroy(buffer);
+			return NULL;
+		}
+	}
+
+	/* 这份像素不是客户端给的，没有 resource 可发 release，也不会有人来
+	 * 销毁它 —— 谁都不再引用时由 weston_buffer_destroy() 连像素一起收掉。 */
+	return buffer;
+}
+
+WL_EXPORT void
+weston_surface_attach_image(struct weston_surface *surface,
+			    struct weston_buffer *buffer)
+{
+	assert(buffer);
+	assert(buffer->type == WESTON_BUFFER_IMAGE);
+
+	weston_buffer_reference(&surface->buffer_ref, buffer,
+				BUFFER_MAY_BE_ACCESSED);
+
+	weston_surface_set_size(surface, buffer->width, buffer->height);
+
+	pixman_region32_fini(&surface->opaque);
+	pixman_region32_init(&surface->opaque);
+	surface->is_opaque = false;
+
+	surface->pending.status |=
+		WESTON_SURFACE_DIRTY_BUFFER | WESTON_SURFACE_DIRTY_BUFFER_PARAMS |
+		WESTON_SURFACE_DIRTY_SIZE;
 }
 
 static void
@@ -10224,6 +10300,9 @@ debug_scene_view_print_buffer(FILE *fp, struct weston_view *view)
 	case WESTON_BUFFER_AHB:
 		fputs("\t\tAHardwareBuffer buffer\n", fp);
 		break;
+	case WESTON_BUFFER_IMAGE:
+		fputs("\t\tcompositor image buffer\n", fp);
+		break;
 	case WESTON_BUFFER_RENDERER_OPAQUE:
 		fputs("\t\tEGL buffer:\n"
 		      "\t\t\t[format may be inaccurate]\n", fp);
@@ -10913,6 +10992,10 @@ weston_compositor_create(struct wl_display *display,
 	wl_data_device_manager_init(ec->wl_display);
 
 	wl_display_init_shm(ec->wl_display);
+
+	/* 标准光标改由合成器按 Xcursor 主题画（cursor-shape-v1）。读不到主题
+	 * 就什么都不做，客户端继续走自己传位图的老路，见 cursor-shape.c。 */
+	weston_compositor_enable_cursor_shape(ec);
 
 	loop = wl_display_get_event_loop(ec->wl_display);
 	ec->idle_source = wl_event_loop_add_timer(loop, idle_handler, ec);

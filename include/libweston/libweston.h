@@ -820,6 +820,12 @@ struct weston_pointer {
 	struct wl_listener sprite_destroy_listener;
 	struct weston_coord_surface hotspot;
 
+	/* 合成器自绘的指针（cursor-shape-v1 的 shape）。surface 与 view 归指针
+	 * 所有，不与客户端共享；换成客户端给的光标前必须先销毁它们，见
+	 * weston_pointer_set_cursor_image()。两者同时非 NULL 或同时为 NULL。 */
+	struct weston_surface *shape_surface;
+	struct weston_view *shape_view;
+
 	struct weston_pointer_grab *grab;
 	struct weston_pointer_grab default_grab;
 	struct weston_coord_global grab_pos;
@@ -1044,6 +1050,47 @@ weston_pointer_move(struct weston_pointer *pointer,
 void
 weston_pointer_move_to(struct weston_pointer *pointer,
 		       struct weston_coord_global pos);
+
+/** 用合成器自己画的图替换指针外观。
+ *
+ * 走的是 wp_cursor_shape_v1 那条路：客户端只说"要哪种形状"，图由合成器
+ * 按 XCURSOR_THEME 指定的主题画。与客户端给光标（wl_pointer.set_cursor）
+ * 互斥 —— 先装 client 光标再调这个，client 光标会让位；反过来客户端之后
+ * 调 set_cursor，这个自绘光标会被销毁。
+ *
+ * @param pointer 目标指针
+ * @param width 图宽，@p pixels 长度必须是 width * height
+ * @param height 图高
+ * @param pixels ARGB8888 预乘像素，热点的坐标系与图一致
+ * @param hotspot_x 热点 X
+ * @param hotspot_y 热点 Y
+ * @return 成功返回 true；内存不够返回 false，此时指针外观不变
+ */
+bool
+weston_pointer_set_cursor_image(struct weston_pointer *pointer,
+				int width, int height, const uint32_t *pixels,
+				int32_t hotspot_x, int32_t hotspot_y);
+
+/** 换掉自绘指针的图，尺寸不变时走快路径。
+ *
+ * 动画光标每 100ms 换一帧，用 set_cursor_image() 会每帧销毁重建 surface
+ * 与 view —— view 一旦从图层上摘下来，渲染线程正好在那一瞬出一帧就是闪，
+ * 帧率一高看着就是抽。这里在尺寸不变时只换缓冲，surface/view 原地复用。
+ *
+ * 尺寸变了、或自绘光标已经不在（客户端接管了）时返回 false，调用方应改调
+ * weston_pointer_set_cursor_image() 完整重建。
+ *
+ * @return 成功换帧返回 true；需要调用方完整重建时返回 false
+ */
+bool
+weston_pointer_update_cursor_image(struct weston_pointer *pointer,
+				   int width, int height,
+				   const uint32_t *pixels,
+				   int32_t hotspot_x, int32_t hotspot_y);
+
+/** 撤掉自绘指针，回到"没有光标"的状态。 */
+void
+weston_pointer_clear_cursor_image(struct weston_pointer *pointer);
 void
 weston_keyboard_set_focus(struct weston_keyboard *keyboard,
 			  struct weston_surface *surface);
@@ -1678,11 +1725,24 @@ struct weston_solid_buffer_values {
 	float r, g, b, a;
 };
 
+/**
+ * 合成器自己持有的像素数据。
+ *
+ * 与 SHM / DMABUF 不同，这份像素不是客户端给的，没有 wl_resource 可挂，
+ * 所以引用计数只走 weston_buffer：最后一个引用放开时连像素一起 free。
+ * 目前只给合成器自绘指针（cursor-shape-v1）用。
+ */
+struct weston_image_buffer_values {
+	/** ARGB8888（预乘），行距见 weston_buffer::stride */
+	uint32_t *pixels;
+};
+
 enum weston_buffer_type {
 	WESTON_BUFFER_SHM,
 	WESTON_BUFFER_DMABUF,
 	WESTON_BUFFER_RENDERER_OPAQUE,
 	WESTON_BUFFER_SOLID,
+	WESTON_BUFFER_IMAGE,
 	WESTON_BUFFER_AHB,
 };
 
@@ -1698,6 +1758,7 @@ struct weston_buffer {
 		void *dmabuf;
 		void *legacy_buffer;
 		struct weston_solid_buffer_values solid;
+		struct weston_image_buffer_values image;
 		void *ahb;
 	};
 
@@ -2449,6 +2510,29 @@ weston_surface_attach_solid(struct weston_surface *surface,
 void
 weston_buffer_destroy_solid(struct weston_buffer_reference *buffer_ref);
 
+/** 造一份合成器自有的像素缓冲。
+ *
+ * 像素会被复制一份，调用方不必保留 @p pixels。缓冲没有 wl_resource，
+ * 生命周期跟着引用计数走：谁都不 ref 了就随 weston_buffer 一起 free。
+ *
+ * @param compositor 合成器
+ * @param width 宽度（像素）
+ * @param height 高度（像素）
+ * @param pixels ARGB8888 预乘像素，长度 width * height
+ * @return 新缓冲；内存不够返回 NULL
+ */
+struct weston_buffer *
+weston_buffer_create_image(struct weston_compositor *compositor,
+			   int width, int height, const uint32_t *pixels);
+
+/** 把一份自有的像素缓冲挂到 surface 上（与 weston_surface_attach_solid 对称）。
+ *
+ * 只给合成器内部 surface 用：客户端不可能拿到 WESTON_BUFFER_IMAGE 类型的缓冲。
+ */
+void
+weston_surface_attach_image(struct weston_surface *surface,
+			    struct weston_buffer *buffer);
+
 bool
 weston_surface_has_content(struct weston_surface *surface);
 
@@ -2560,6 +2644,21 @@ weston_compositor_create(struct wl_display *display,
 
 void *
 weston_compositor_get_test_data(struct weston_compositor *ec);
+
+/** 宣 wp_cursor_shape_manager_v1，让客户端把标准光标的形状交给合成器画。
+ *
+ * 主题从 XCURSOR_THEME（默认 default）里读，搜索路径取 XCURSOR_PATH，尺寸取
+ * XCURSOR_SIZE（缺省 32）再按输出缩放放大。读不到主题时回落到内置的那份
+ * 16x16 图形，所以只要内存够就一定宣得出来；真要换外观就往 rootfs 的
+ * /usr/share/icons 里放一套 Xcursor 主题。
+ *
+ * 宣了之后，客户端遇到标准光标（箭头、工字、手型……）只发形状不发图，
+ * 图由合成器按主题画；程序自己画的光标依旧走 wl_pointer.set_cursor 位图。
+ *
+ * @return 宣出了 global 返回 true
+ */
+bool
+weston_compositor_enable_cursor_shape(struct weston_compositor *compositor);
 
 bool
 weston_compositor_add_destroy_listener_once(struct weston_compositor *compositor,

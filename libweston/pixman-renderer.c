@@ -833,6 +833,19 @@ pixman_renderer_attach(struct weston_paint_node *pnode)
 		return;
 	}
 
+	if (buffer->type == WESTON_BUFFER_IMAGE) {
+		/* 合成器自己的像素：像素归 buffer 所有，这里只借用，不接管
+		 * 释放（release_image 只 unref，不会 free 像素）。 */
+		ps->image = pixman_image_create_bits(PIXMAN_a8r8g8b8,
+			buffer->width, buffer->height,
+			buffer->image.pixels, buffer->stride);
+		ps->buffer_destroy_listener.notify =
+			buffer_state_handle_buffer_destroy;
+		wl_signal_add(&buffer->destroy_signal,
+			      &ps->buffer_destroy_listener);
+		return;
+	}
+
 	if (buffer->type != WESTON_BUFFER_SHM) {
 		weston_log("Pixman renderer supports only SHM buffers\n");
 		weston_buffer_reference(&ps->buffer_ref, NULL,

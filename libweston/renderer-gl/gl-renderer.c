@@ -4514,6 +4514,7 @@ gl_renderer_attach(struct weston_paint_node *pnode)
 	case WESTON_BUFFER_DMABUF:
 	case WESTON_BUFFER_RENDERER_OPAQUE:
 	case WESTON_BUFFER_AHB:
+	case WESTON_BUFFER_IMAGE:
 		gl_renderer_attach_buffer(es, buffer);
 		break;
 	case WESTON_BUFFER_SOLID:
@@ -4539,11 +4540,68 @@ out:
 	weston_buffer_release_reference(&gs->buffer_release_ref, NULL);
 }
 
+/* 合成器自己的像素缓冲（WESTON_BUFFER_IMAGE）：一次性拷进一张纹理。
+ *
+ * 与 SHM 的差别是不做 shadow/增量上传 —— 这份数据不会变，缓冲换掉就是新图。
+ */
+static struct gl_buffer_state *
+import_image(struct gl_renderer *gr, struct weston_buffer *buffer)
+{
+	const struct pixel_format_info *info = buffer->pixel_format;
+	struct gl_buffer_state *gb;
+
+	if (!info || !info->gl.internal || !buffer->image.pixels)
+		return NULL;
+
+	gb = zalloc(sizeof(*gb));
+	if (!gb)
+		return NULL;
+
+	gb->gr = gr;
+	pixman_region32_init(&gb->texture_damage);
+	wl_list_init(&gb->destroy_listener.link);
+
+	gb->num_textures = 1;
+	gb->pitch = buffer->stride / 4;
+	gb->shader_variant = SHADER_VARIANT_RGBA;
+	ARRAY_COPY(gb->texture_format[0].swizzles.array,
+		   info->gl.swizzles.array);
+
+	gl_texture_2d_init(gr, 1, info->gl.internal,
+			   buffer->width, buffer->height, &gb->textures[0]);
+	gl_texture_parameters_init(gr, &gb->parameters[0], GL_TEXTURE_2D,
+				   NULL, NULL,
+				   gb->texture_format[0].swizzles.array, false);
+
+	glBindTexture(GL_TEXTURE_2D, gb->textures[0]);
+	gl_texture_2d_store(gr, 0, 0, 0, buffer->width, buffer->height,
+			    info->gl.external, info->gl.type,
+			    buffer->image.pixels);
+
+	return gb;
+}
+
 static void
 gl_renderer_buffer_init(struct weston_compositor *etc,
 			struct weston_buffer *buffer)
 {
 	struct gl_buffer_state *gb;
+
+	if (buffer->type == WESTON_BUFFER_IMAGE) {
+		assert(!buffer->renderer_private);
+
+		gb = import_image(get_renderer(etc), buffer);
+		if (!gb) {
+			weston_log("GL-renderer: failed to upload image buffer "
+				   "%dx%d\n", buffer->width, buffer->height);
+			return;
+		}
+
+		buffer->renderer_private = gb;
+		gb->destroy_listener.notify = handle_buffer_destroy;
+		wl_signal_add(&buffer->destroy_signal, &gb->destroy_listener);
+		return;
+	}
 
 	if (buffer->type == WESTON_BUFFER_AHB) {
 		struct winfusion_ahb_buffer *ahb = buffer->ahb;
@@ -4652,6 +4710,7 @@ gl_renderer_surface_copy_content(struct weston_surface *surface,
 	case WESTON_BUFFER_DMABUF:
 	case WESTON_BUFFER_RENDERER_OPAQUE:
 	case WESTON_BUFFER_AHB:
+	case WESTON_BUFFER_IMAGE:
 		break;
 	}
 

@@ -1397,6 +1397,181 @@ pointer_unmap_sprite(struct weston_pointer *pointer)
 	pointer->sprite = NULL;
 }
 
+/* 合成器自绘指针（wp_cursor_shape_v1）的收尾。
+ *
+ * 光标表面本来只能由客户端给（wl_pointer.set_cursor），合成器只负责摆位置。
+ * 走 cursor-shape 时图由合成器画，于是这里有一份归指针所有的私有 surface。
+ * 它和客户端光标共用 pointer->sprite，所以两边换手前都要先清掉对方。
+ */
+static void
+pointer_destroy_shape_cursor(struct weston_pointer *pointer)
+{
+	struct weston_surface *surface = pointer->shape_surface;
+
+	if (!surface)
+		return;
+
+	if (pointer->sprite == pointer->shape_view)
+		pointer->sprite = NULL;
+
+	if (weston_surface_is_mapped(surface))
+		weston_surface_unmap(surface);
+
+	weston_view_destroy(pointer->shape_view);
+
+	pointer->shape_view = NULL;
+	pointer->shape_surface = NULL;
+	/* surface 自己那份 buffer 引用跟着它一起放掉，像素缓冲由此收尾。 */
+	weston_surface_unref(surface);
+}
+
+WL_EXPORT bool
+weston_pointer_set_cursor_image(struct weston_pointer *pointer,
+				int width, int height, const uint32_t *pixels,
+				int32_t hotspot_x, int32_t hotspot_y)
+{
+	struct weston_compositor *ec;
+	struct weston_surface *surface, *old_surface;
+	struct weston_view *view, *old_view;
+	struct weston_buffer *buffer;
+
+	if (!pointer || !pointer->seat)
+		return false;
+	if (!pixels || width <= 0 || height <= 0)
+		return false;
+
+	ec = pointer->seat->compositor;
+
+	buffer = weston_buffer_create_image(ec, width, height, pixels);
+	if (!buffer)
+		return false;
+
+	/* 客户端给的位图光标让位，两者共用 pointer->sprite。 */
+	if (pointer->sprite && pointer->sprite != pointer->shape_view)
+		pointer_unmap_sprite(pointer);
+
+	/* 旧的自绘光标先留着，等新的挂上去再收 —— 动画换帧时这里每 100ms
+	 * 走一次，先拆后建会有一小段时间光标根本不在图层上，渲染线程正好
+	 * 在那一刻出一帧的话就是闪一下，帧率一高看着就是抽。 */
+	old_surface = pointer->shape_surface;
+	old_view = pointer->shape_view;
+
+	surface = weston_surface_create(ec, NULL);
+	if (!surface)
+		goto err_buffer;
+
+	weston_surface_set_label_static(surface, "cursor-shape");
+	/* attach 之后 surface 自己拿着引用，后面的失败路径 unref 它就够。 */
+	weston_surface_attach_image(surface, buffer);
+
+	view = weston_view_create(surface);
+	if (!view)
+		goto err_surface;
+
+	/* 光标不吃输入。committed 和 pending 两份都要清：pending 那份一旦被
+	 * commit 应用下来就会把 surface->input 覆盖成整块（见
+	 * weston_pointer_update_cursor_image 里的说明）。 */
+	empty_region(&surface->input);
+	empty_region(&surface->pending.input);
+	surface->pending.status |= WESTON_SURFACE_DIRTY_INPUT;
+
+	weston_surface_map(surface);
+	weston_view_move_to_layer(view, &ec->cursor_layer.view_list);
+
+	pointer->shape_surface = surface;
+	pointer->shape_view = view;
+	pointer->sprite = view;
+	pointer->hotspot = weston_coord_surface(hotspot_x, hotspot_y, surface);
+	weston_view_set_position_with_offset(view, pointer->pos,
+					     weston_coord_surface_invert(pointer->hotspot));
+
+	/* 新的已经摆好位置了，旧的现在才收。 */
+	if (old_surface) {
+		if (weston_surface_is_mapped(old_surface))
+			weston_surface_unmap(old_surface);
+		weston_view_destroy(old_view);
+		weston_surface_unref(old_surface);
+	}
+
+	weston_view_schedule_repaint(view);
+
+	return true;
+
+err_surface:
+	weston_surface_unref(surface);
+	return false;
+
+err_buffer:
+	/* 还没人引用这份缓冲：一进一出，让引用计数归零把它连同像素收掉。 */
+	{
+		struct weston_buffer_reference ref = { 0 };
+
+		weston_buffer_reference(&ref, buffer, BUFFER_MAY_BE_ACCESSED);
+		weston_buffer_reference(&ref, NULL, BUFFER_WILL_NOT_BE_ACCESSED);
+	}
+	return false;
+}
+
+WL_EXPORT bool
+weston_pointer_update_cursor_image(struct weston_pointer *pointer,
+				   int width, int height,
+				   const uint32_t *pixels,
+				   int32_t hotspot_x, int32_t hotspot_y)
+{
+	struct weston_surface *surface;
+	struct weston_buffer *buffer;
+
+	if (!pointer || !pointer->seat)
+		return false;
+	if (!pixels || width <= 0 || height <= 0)
+		return false;
+
+	surface = pointer->shape_surface;
+	if (!surface || !pointer->shape_view)
+		return false;
+	/* 客户端已经接管光标了：交给完整重建那条路去把控制权拿回来 */
+	if (pointer->sprite != pointer->shape_view)
+		return false;
+	if (surface->width != width || surface->height != height)
+		return false;
+
+	buffer = weston_buffer_create_image(pointer->seat->compositor,
+					    width, height, pixels);
+	if (!buffer)
+		return false;
+
+	/* 这个 surface 是合成器自己的，没有客户端替它 commit，状态得自己推：
+	 * 只改 buffer_ref 不 commit 的话渲染器不知道缓冲换了，画面还是旧帧。 */
+	weston_buffer_reference(&surface->pending.buffer_ref, buffer,
+				BUFFER_MAY_BE_ACCESSED);
+	/* 光标不吃输入。这句必须在 commit 之前：commit 会用 pending.input 覆盖
+	 * surface->input，而 pending.input 初始是 infinite（见
+	 * weston_surface_state_init），一旦带 DIRTY_SIZE 提交，光标 surface 就
+	 * 变成整块可点。那时 weston_compositor_pick_view() 会把光标自己的 view
+	 * 当成指针底下的目标，它的 surface 没有 resource，focus_client 为空，
+	 * 按键就被当成"没有焦点"直接丢掉 —— 表现出来就是左键有概率不响应。 */
+	empty_region(&surface->pending.input);
+	surface->pending.status |= WESTON_SURFACE_DIRTY_BUFFER |
+				   WESTON_SURFACE_DIRTY_BUFFER_PARAMS |
+				   WESTON_SURFACE_DIRTY_SIZE |
+				   WESTON_SURFACE_DIRTY_INPUT;
+	weston_surface_commit(surface);
+
+	pointer->hotspot = weston_coord_surface(hotspot_x, hotspot_y, surface);
+	weston_view_set_position_with_offset(pointer->shape_view, pointer->pos,
+					     weston_coord_surface_invert(pointer->hotspot));
+	weston_view_schedule_repaint(pointer->shape_view);
+
+	return true;
+}
+
+WL_EXPORT void
+weston_pointer_clear_cursor_image(struct weston_pointer *pointer)
+{
+	if (pointer)
+		pointer_destroy_shape_cursor(pointer);
+}
+
 static void
 pointer_handle_sprite_destroy(struct wl_listener *listener, void *data)
 {
@@ -1458,6 +1633,7 @@ weston_pointer_destroy(struct weston_pointer *pointer)
 
 	wl_signal_emit(&pointer->destroy_signal, pointer);
 
+	pointer_destroy_shape_cursor(pointer);
 	if (pointer->sprite)
 		pointer_unmap_sprite(pointer);
 
@@ -3619,6 +3795,9 @@ pointer_cursor_surface_committed(struct weston_surface *es,
 	}
 }
 
+/* 客户端拿位图顶掉标准光标只提示一次，用来判断光标到底是谁在画 */
+static bool bitmap_cursor_logged;
+
 static void
 pointer_set_cursor(struct wl_client *client, struct wl_resource *resource,
 		   uint32_t serial, struct wl_resource *surface_resource,
@@ -3646,6 +3825,8 @@ pointer_set_cursor(struct wl_client *client, struct wl_resource *resource,
 		return;
 
 	if (!surface) {
+		/* 客户端撤掉光标：自绘的那份也一起收掉。 */
+		pointer_destroy_shape_cursor(pointer);
 		if (pointer->sprite)
 			pointer_unmap_sprite(pointer);
 		return;
@@ -3660,6 +3841,14 @@ pointer_set_cursor(struct wl_client *client, struct wl_resource *resource,
 					    resource,
 					    WL_POINTER_ERROR_ROLE) < 0)
 			return;
+
+		/* 客户端给了位图光标：合成器自绘的那份让位。 */
+		if (!bitmap_cursor_logged) {
+			weston_log("cursor-shape: 客户端改用位图光标，"
+				   "标准光标让位\n");
+			bitmap_cursor_logged = true;
+		}
+		pointer_destroy_shape_cursor(pointer);
 
 		if (pointer->sprite)
 			pointer_unmap_sprite(pointer);
@@ -4301,6 +4490,8 @@ weston_seat_release_pointer(struct weston_seat *seat)
 		weston_pointer_clear_focus(pointer);
 		weston_pointer_cancel_grab(pointer);
 
+		/* 指针对象留着复用，自绘光标得跟着设备一起撤。 */
+		pointer_destroy_shape_cursor(pointer);
 		if (pointer->sprite)
 			pointer_unmap_sprite(pointer);
 
