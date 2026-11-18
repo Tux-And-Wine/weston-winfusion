@@ -16,9 +16,9 @@
  * 主题与尺寸取环境变量 XCURSOR_THEME（缺省 default）、XCURSOR_SIZE（缺省 32，
  * 再按输出缩放放大）与 XCURSOR_PATH（缺省用 xcursor 自带的那几条路径）。
  *
- * rootfs 里没装图标主题时回落到内置那份 16x16 图形（cursor-data.h），所以
- * 这个 global 一定能宣出来；要换外观就往 rootfs 的 /usr/share/icons 里放
- * 一套主题，或者用 XCURSOR_THEME 指过去。
+ * rootfs 里没装图标主题时回落到内置那套小图（cursor-data.h，箭头只有
+ * 10x16），所以这个 global 一定能宣出来；要换外观就往 rootfs 的
+ * /usr/share/icons 里放一套主题，或者用 XCURSOR_THEME 指过去。
  */
 
 #include "config.h"
@@ -77,6 +77,7 @@ static struct {
 } theme;
 
 static struct wl_listener compositor_destroy_listener;
+static struct wl_listener seat_created_listener;
 static bool cursor_shape_enabled;
 
 static const char *
@@ -148,43 +149,130 @@ theme_find(const char *name)
 	return NULL;
 }
 
+/* 双线性取一个像素。源图是预乘 ARGB（Xcursor 与内置素材都是这个约定），
+ * 所以四个通道直接线性插值就是对的，透明边缘不会渗出黑边。坐标是像素中心
+ * 坐标系，可以落在像素之间，调用方负责夹到 [0, 尺寸-1]。 */
+static uint32_t
+sample_bilinear(const uint32_t *src, int width, int height,
+		double fx, double fy)
+{
+	int x0, y0, x1, y1;
+	double tx, ty;
+	double w00, w01, w10, w11;
+	uint32_t p00, p01, p10, p11;
+	double a, r, g, b;
+
+	if (fx < 0.0)
+		fx = 0.0;
+	if (fy < 0.0)
+		fy = 0.0;
+	if (fx > width - 1)
+		fx = width - 1;
+	if (fy > height - 1)
+		fy = height - 1;
+
+	x0 = (int) fx;
+	y0 = (int) fy;
+	x1 = (x0 + 1 < width) ? x0 + 1 : x0;
+	y1 = (y0 + 1 < height) ? y0 + 1 : y0;
+	tx = fx - x0;
+	ty = fy - y0;
+
+	p00 = src[(size_t) y0 * width + x0];
+	p01 = src[(size_t) y0 * width + x1];
+	p10 = src[(size_t) y1 * width + x0];
+	p11 = src[(size_t) y1 * width + x1];
+
+	w00 = (1.0 - tx) * (1.0 - ty);
+	w01 = tx * (1.0 - ty);
+	w10 = (1.0 - tx) * ty;
+	w11 = tx * ty;
+
+	a = ((p00 >> 24) & 0xff) * w00 + ((p01 >> 24) & 0xff) * w01 +
+	    ((p10 >> 24) & 0xff) * w10 + ((p11 >> 24) & 0xff) * w11;
+	r = ((p00 >> 16) & 0xff) * w00 + ((p01 >> 16) & 0xff) * w01 +
+	    ((p10 >> 16) & 0xff) * w10 + ((p11 >> 16) & 0xff) * w11;
+	g = ((p00 >> 8) & 0xff) * w00 + ((p01 >> 8) & 0xff) * w01 +
+	    ((p10 >> 8) & 0xff) * w10 + ((p11 >> 8) & 0xff) * w11;
+	b = (p00 & 0xff) * w00 + (p01 & 0xff) * w01 +
+	    (p10 & 0xff) * w10 + (p11 & 0xff) * w11;
+
+	return ((uint32_t) (a + 0.5) << 24) | ((uint32_t) (r + 0.5) << 16) |
+	       ((uint32_t) (g + 0.5) << 8) | (uint32_t) (b + 0.5);
+}
+
 /* 把一帧重采样到目标尺寸。
  *
  * 必须能任意缩放，不能只做整数倍放大：很多主题（尤其 Windows .ani 转出来的
  * 那类）只带一档尺寸，比如 64。xcursor 只能从现有几档里挑最接近的一档，
  * 挑完还是 64 —— XCURSOR_SIZE 设成 32 也毫无变化。所以这里按目标尺寸自己
- * 重采样一遍，最近邻就够：光标只有几十像素，插值看不出差别。 */
+ * 重采样一遍。
+ *
+ * 两条约束决定观感，缺一条都能一眼看出来：
+ *
+ * 1. 等比。素材不是方的 —— 内置那份箭头是 10x16（libwayland-cursor 的 SuSE
+ *    图形），主题里的 xterm 9x16、hand1 13x16 同理。按 dst_width x dst_height
+ *    硬拉会把箭头压扁：32x32 时横向 3.2 倍、纵向 2 倍，看上去就是"被拉伸
+ *    变形"。所以只取一个统一系数（能完整塞进目标框的最大等比），输出尺寸由
+ *    源图比例决定，热点跟着同一个系数走。
+ * 2. 双线性。原来取最近邻，放大时边缘是硬台阶（锯齿）。光标正好是放大器
+ *    下面最显眼的东西，那一圈台阶挡不住。
+ */
 static bool
 theme_frame_fill(struct theme_frame *frame, const uint32_t *src,
 		 int width, int height, int32_t hotspot_x, int32_t hotspot_y,
 		 int delay, int dst_width, int dst_height)
 {
+	double scale;
+	int out_width, out_height;
 	int x, y;
 
 	if (!src || width <= 0 || height <= 0 ||
 	    dst_width <= 0 || dst_height <= 0)
 		return false;
 
-	frame->pixels = malloc((size_t) dst_width * dst_height *
+	scale = (double) dst_width / width;
+	if ((double) dst_height / height < scale)
+		scale = (double) dst_height / height;
+
+	out_width = (int) (width * scale + 0.5);
+	out_height = (int) (height * scale + 0.5);
+	if (out_width < 1)
+		out_width = 1;
+	if (out_height < 1)
+		out_height = 1;
+
+	frame->pixels = malloc((size_t) out_width * out_height *
 			       sizeof(*frame->pixels));
 	if (!frame->pixels)
 		return false;
 
-	for (y = 0; y < dst_height; y++) {
-		int sy = (int) ((int64_t) y * height / dst_height);
-		const uint32_t *row = src + (size_t) sy * width;
+	/* 采样点取目标像素中心：整体放大不会偏半个像素，箭头尖和热点仍然对齐。 */
+	for (y = 0; y < out_height; y++) {
+		double sy = ((y + 0.5) * height / out_height) - 0.5;
 
-		for (x = 0; x < dst_width; x++) {
-			int sx = (int) ((int64_t) x * width / dst_width);
+		for (x = 0; x < out_width; x++) {
+			double sx = ((x + 0.5) * width / out_width) - 0.5;
 
-			frame->pixels[(size_t) y * dst_width + x] = row[sx];
+			frame->pixels[(size_t) y * out_width + x] =
+				sample_bilinear(src, width, height, sx, sy);
 		}
 	}
 
-	frame->width = dst_width;
-	frame->height = dst_height;
-	frame->hotspot_x = (int32_t) ((int64_t) hotspot_x * dst_width / width);
-	frame->hotspot_y = (int32_t) ((int64_t) hotspot_y * dst_height / height);
+	frame->width = out_width;
+	frame->height = out_height;
+	frame->hotspot_x = (int32_t) (hotspot_x * (double) out_width / width + 0.5);
+	frame->hotspot_y = (int32_t) (hotspot_y * (double) out_height / height + 0.5);
+	/* 热点必须落在图内：越界的话 surface 摆位会把整个光标推出指针位置，
+	 * 表现出来是"点击点偏了一块"。 */
+	if (frame->hotspot_x >= out_width)
+		frame->hotspot_x = out_width - 1;
+	if (frame->hotspot_y >= out_height)
+		frame->hotspot_y = out_height - 1;
+	if (frame->hotspot_x < 0)
+		frame->hotspot_x = 0;
+	if (frame->hotspot_y < 0)
+		frame->hotspot_y = 0;
 	frame->delay = delay;
 	return true;
 }
@@ -300,10 +388,12 @@ out:
 	xcursor_images_destroy(images);
 }
 
-/* 主题读不出来时的兜底：libwayland-cursor 里那份 SuSE 1999 的 16x16 图形。
+/* 主题读不出来时的兜底：libwayland-cursor 里那份 SuSE 1999 的图形。
  *
+ * 尺寸都是十几像素的小图（箭头 10x16、xterm 9x16、hand1 13x16），不是方的。
  * rootfs 里不一定会装图标主题（bionic-rootfs 就没装），但"没有主题"不该
- * 等于"没有标准光标"。跟主题那条路一样按请求尺寸重采样，免得太小看不清。
+ * 等于"没有标准光标"。跟主题那条路一样按请求尺寸重采样（等比 + 双线性，
+ * 见 theme_frame_fill），所以才 32px 也能看清、且不会被拉扁。
  */
 static void
 theme_load_builtin(int size)
@@ -679,6 +769,57 @@ install_cursor_shape(struct cursor_shape_device *device, uint32_t shape,
 	device_start_animation(device, cursor);
 
 	return cursor;
+}
+
+/* 还没有任何客户端说话时，屏幕上也得有个指针。
+ *
+ * Android 那一层默认把系统指针收掉了（TYPE_NULL，指针交给容器画），而合成器
+ * 要等到有客户端绑定 cursor-shape 才会画 —— 也就是容器里的 wine 起来之后。
+ * 于是同一块屏幕上先后是两只不同的指针：wine 起来前根本没画（或者看见的是
+ * 其余来源的那一只），wine 起来后才是这里按 XCURSOR_SIZE 画的那只，尺寸自然
+ * 对不上，调大小也只影响后一段。
+ *
+ * 所以在 seat 建好、还没有客户端说话的时候先装一只默认箭头；客户端一开口
+ * （set_shape 或 set_cursor）就按原来的规则接管，这里不需要额外让位逻辑。 */
+static void
+install_boot_cursor(struct weston_pointer *pointer)
+{
+	const struct theme_cursor *cursor;
+	int scale;
+
+	if (!pointer || pointer->shape_surface || current_cursor.valid)
+		return;
+
+	scale = pointer_scale(pointer);
+	if (!theme_ensure(scale))
+		return;
+
+	cursor = shape_cursor(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+	if (!cursor || cursor->frame_count == 0)
+		return;
+
+	if (!weston_pointer_set_cursor_image(pointer,
+					     cursor->frames[0].width,
+					     cursor->frames[0].height,
+					     cursor->frames[0].pixels,
+					     cursor->frames[0].hotspot_x,
+					     cursor->frames[0].hotspot_y))
+		return;
+
+	current_cursor.pointer = pointer;
+	current_cursor.shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+	current_cursor.scale = scale;
+	current_cursor.valid = true;
+	/* 这只不属于任何客户端，动画也就不该有 owner（没人给它续帧） */
+	current_cursor.owner = NULL;
+}
+
+static void
+handle_seat_created(struct wl_listener *listener, void *data)
+{
+	struct weston_seat *seat = data;
+
+	install_boot_cursor(weston_seat_get_pointer(seat));
 }
 
 /* 指针离开所有客户端表面之后，等这么久还没有客户端来设光标，才由我们自己
@@ -1064,6 +1205,7 @@ WL_EXPORT bool
 weston_compositor_enable_cursor_shape(struct weston_compositor *compositor)
 {
 	struct wl_global *global;
+	struct weston_seat *seat;
 	const char *path = getenv("XCURSOR_PATH");
 
 	if (cursor_shape_enabled)
@@ -1089,6 +1231,14 @@ weston_compositor_enable_cursor_shape(struct weston_compositor *compositor)
 			&compositor_destroy_listener,
 			handle_compositor_destroy);
 	cursor_shape_enabled = true;
+
+	/* 客户端还没来之前先把默认箭头装上，见 install_boot_cursor()。
+	 * 这里 enable 是在 create 阶段调的，seat 正常还没有；真要是已经有了
+	 * （改成运行中 enable）就顺手补一遍。 */
+	seat_created_listener.notify = handle_seat_created;
+	wl_signal_add(&compositor->seat_created_signal, &seat_created_listener);
+	wl_list_for_each(seat, &compositor->seat_list, link)
+		install_boot_cursor(weston_seat_get_pointer(seat));
 
 	weston_log("cursor-shape: %s，尺寸 %dpx，标准光标由合成器画\n",
 		   theme.builtin ? "内置图形" : theme_name(), theme.size);
