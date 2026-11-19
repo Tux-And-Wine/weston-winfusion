@@ -78,7 +78,15 @@ static struct {
 
 static struct wl_listener compositor_destroy_listener;
 static struct wl_listener seat_created_listener;
+static bool seat_listener_added;
 static bool cursor_shape_enabled;
+
+/* 当前活着的 device，只为了让 compositor 销毁时能把它们挂着的动画定时器
+ * 一并摘掉。定时器属于 compositor 的 event loop，而 device 由客户端的
+ * wl_resource 管生命周期，两头收尾的时机对不上。
+ * 链表在 weston_compositor_enable_cursor_shape() 里初始化：每轮 compositor
+ * 都从空表开始，上一轮的 device 在 destroy 阶段已经全部收掉了。 */
+static struct wl_list device_list;
 
 static const char *
 theme_name(void)
@@ -568,6 +576,7 @@ static struct {
 #define CURSOR_ANIM_FALLBACK_DELAY 100
 
 struct cursor_shape_device {
+	struct wl_list link;		/* 挂在 device_list 上，见 handle_compositor_destroy() */
 	struct wl_resource *resource;
 	struct weston_pointer *pointer;
 	struct wl_listener pointer_destroy_listener;
@@ -1082,8 +1091,12 @@ device_handle_resource_destroy(struct wl_resource *resource)
 	if (default_restore_device == device)
 		default_restore_disarm();
 
-	if (device->timer)
+	if (device->timer) {
 		wl_event_source_remove(device->timer);
+		device->timer = NULL;
+	}
+
+	wl_list_remove(&device->link);
 
 	free(device);
 }
@@ -1136,6 +1149,8 @@ device_create(struct wl_client *client, struct wl_resource *manager,
 
 	wl_resource_set_implementation(device->resource, &device_implementation,
 				       device, device_handle_resource_destroy);
+
+	wl_list_insert(&device_list, &device->link);
 
 	return device->resource;
 }
@@ -1194,9 +1209,47 @@ bind_manager(struct wl_client *client, void *data, uint32_t version,
 		   version);
 }
 
+/* compositor 收尾。这里必须把挂在本轮 event loop 上的定时器与缓存全部清掉。
+ *
+ * 这个文件的状态是**跨 compositor 复用**的 static：app 每启动一个容器就新建一个
+ * compositor（Launcher.startWeston → new Weston()），容器退出时销毁。event loop
+ * 随 compositor 一起释放，而 default_restore_timer / device->timer 这些指针不会
+ * 自己变空 —— 下一轮启动时它们仍指向上一轮已释放的 wl_event_source，
+ * wl_event_source_timer_update() 往里写就是野内存。实测第二次启动容器后，
+ * 游戏一销毁窗口就 SIGSEGV 在 default_restore_arm()（栈：weston_surface_unmap →
+ * weston_pointer_clear_focus → weston_pointer_set_focus → focus_signal）。
+ *
+ * 此刻 loop 还活着（wl_display_destroy 在这之后），所以可以正规 remove。 */
 static void
 handle_compositor_destroy(struct wl_listener *listener, void *data)
 {
+	struct cursor_shape_device *device;
+
+	if (seat_listener_added) {
+		wl_list_remove(&seat_created_listener.link);
+		seat_listener_added = false;
+	}
+
+	default_restore_device = NULL;
+	if (default_restore_timer) {
+		wl_event_source_remove(default_restore_timer);
+		default_restore_timer = NULL;
+	}
+
+	/* device 自己由客户端的 wl_resource 收尾（可能晚于这一步），这里只摘掉
+	 * 它们的定时器。 */
+	wl_list_for_each(device, &device_list, link) {
+		if (device->timer) {
+			wl_event_source_remove(device->timer);
+			device->timer = NULL;
+		}
+	}
+
+	/* 缓存里的指针跟着 compositor 走了，留着会让下一轮的逻辑误判"已经装过"。 */
+	current_cursor.pointer = NULL;
+	current_cursor.owner = NULL;
+	current_cursor.valid = false;
+
 	theme_unload();
 	cursor_shape_enabled = false;
 }
@@ -1231,12 +1284,16 @@ weston_compositor_enable_cursor_shape(struct weston_compositor *compositor)
 			&compositor_destroy_listener,
 			handle_compositor_destroy);
 	cursor_shape_enabled = true;
+	/* 上一轮的 device 已经随客户端的 wl_resource 收掉了，这里从空表重新开始，
+	 * 免得 handle_compositor_destroy() 遍历到已经不存在的节点。 */
+	wl_list_init(&device_list);
 
 	/* 客户端还没来之前先把默认箭头装上，见 install_boot_cursor()。
 	 * 这里 enable 是在 create 阶段调的，seat 正常还没有；真要是已经有了
 	 * （改成运行中 enable）就顺手补一遍。 */
 	seat_created_listener.notify = handle_seat_created;
 	wl_signal_add(&compositor->seat_created_signal, &seat_created_listener);
+	seat_listener_added = true;
 	wl_list_for_each(seat, &compositor->seat_list, link)
 		install_boot_cursor(weston_seat_get_pointer(seat));
 
