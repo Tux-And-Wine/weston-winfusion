@@ -144,9 +144,11 @@ struct winfusion_surface {
 };
 
 /*
- * One compositor. Kept for the lifetime of the process, like the state of the
- * other WinFusion private protocols: the per-surface objects are owned by
- * their wl_resource, only this small bookkeeping struct is permanent.
+ * One compositor round. The per-surface objects are owned by their
+ * wl_resource; this bookkeeping struct lives and dies with the compositor
+ * it was created for. It cannot be permanent: the shell it points to is
+ * freed when that compositor is destroyed, and the app process runs a new
+ * compositor for every container, so a leftover instance would dangle.
  */
 struct winfusion_desktop {
 	struct desktop_shell *shell;
@@ -196,6 +198,10 @@ struct winfusion_desktop {
 	 * the host WSI attaches straight to a sub-surface of the window -- gets
 	 * the same rescue a placed surface gets. See subsurface_watch_commit(). */
 	struct wl_listener surface_created;
+
+	/* Takes the instance off the global list and frees it when its
+	 * compositor dies. See winfusion_desktop_compositor_destroy(). */
+	struct wl_listener compositor_destroy;
 };
 
 static struct wl_list winfusion_desktops;	/* struct winfusion_desktop::link */
@@ -2343,7 +2349,8 @@ subsurface_watch_commit(struct wl_listener *listener, void *data)
 		return;
 
 	shsurf = get_shell_surface(root->surface);
-	if (shsurf && placement_ensure_paint_node(state, shsurf))
+	if (shsurf && shsurf->view &&
+	    placement_ensure_paint_node(state, shsurf))
 		force_full_repaint(surface);
 }
 
@@ -2362,6 +2369,56 @@ winfusion_desktop_surface_created(struct wl_listener *listener, void *data)
 	watch->destroy.notify = subsurface_watch_destroy;
 	wl_signal_add(&surface->commit_signal, &watch->commit);
 	wl_signal_add(&surface->destroy_signal, &watch->destroy);
+}
+
+/* The compositor is going away, and the shell it owns with it: this instance
+ * must not stay on the global list, or the next compositor round would walk
+ * a bookkeeping struct whose shell pointer has been freed. The watches die
+ * with their surfaces, so only the instance itself is left to clean up.
+ *
+ * The per-surface states normally die before this, with their client
+ * resources (the frontend destroys all clients before the compositor).
+ * Should any remain, orphan them rather than free them: their wl_resource
+ * still owns them, and their destructors tolerate a NULL owner. */
+static void
+winfusion_desktop_compositor_destroy(struct wl_listener *listener, void *data)
+{
+	struct winfusion_desktop *instance =
+		wl_container_of(listener, instance, compositor_destroy);
+	struct winfusion_surface *state, *next;
+
+	wl_list_remove(&instance->surface_created.link);
+	wl_list_remove(&instance->compositor_destroy.link);
+
+	wl_list_for_each_safe(state, next, &instance->surfaces, link) {
+		/* Take the scale transform off any view that still holds it:
+		 * a transform left linked into a live view would dangle when
+		 * the state is freed. Views are reached through the surface,
+		 * not the shell surface: shell_destroy runs before this
+		 * listener and may already have destroyed the shell surface
+		 * and its view, and a view that is gone is no longer in the
+		 * surface's list, so nothing is read through a freed link. */
+		if (state->desktop_scale_added) {
+			struct weston_view *view;
+
+			state->desktop_scale_added = false;
+			if (state->surface) {
+				wl_list_for_each(view, &state->surface->views,
+						 surface_link)
+					view_drop_scale(view, &state->desktop_scale);
+			}
+			wl_list_init(&state->desktop_scale.link);
+		}
+		wl_list_remove(&state->link);
+		wl_list_init(&state->link);
+		state->owner = NULL;
+		state->sibling = NULL;
+		state->has_stacking = false;
+		state->below = false;
+	}
+
+	wl_list_remove(&instance->link);
+	free(instance);
 }
 
 int
@@ -2394,6 +2451,10 @@ winfusion_desktop_setup(struct desktop_shell *shell)
 	instance->surface_created.notify = winfusion_desktop_surface_created;
 	wl_signal_add(&shell->compositor->create_surface_signal,
 		      &instance->surface_created);
+
+	instance->compositor_destroy.notify = winfusion_desktop_compositor_destroy;
+	wl_signal_add(&shell->compositor->destroy_signal,
+		      &instance->compositor_destroy);
 
 	return 0;
 }
