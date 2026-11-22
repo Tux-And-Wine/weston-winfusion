@@ -11590,7 +11590,7 @@ static const char * const backend_map[] = {
 	[WESTON_BACKEND_VNC] =		"vnc-backend.so",
 	[WESTON_BACKEND_WAYLAND] =	"wayland-backend.so",
 #ifdef __WINFUSION__
-	[WESTON_BACKEND_WINFUSION] =	"winfusion-backend.so",
+	[WESTON_BACKEND_WINFUSION] =	"libwinfusion-backend.so",
 #endif
 	[WESTON_BACKEND_X11] =		"x11-backend.so",
 };
@@ -11650,7 +11650,7 @@ weston_compositor_init_renderer(struct weston_compositor *compositor,
 
 	switch (renderer_type) {
 	case WESTON_RENDERER_GL:
-		gl_renderer = weston_load_module("gl-renderer.so",
+		gl_renderer = weston_load_module("libgl-renderer.so",
 						 "gl_renderer_interface",
 						 LIBWESTON_MODULEDIR);
 		if (!gl_renderer)
