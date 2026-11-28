@@ -120,6 +120,23 @@ get_renderer(struct weston_compositor *ec)
 	return (struct pixman_renderer *)ec->renderer;
 }
 
+/* 显式判类型，不要用 buffer->shm_buffer 当"是不是 SHM"的判据。
+ *
+ * weston_buffer 里 shm_buffer 与 image/dmabuf/ahb 共用同一个 union：合成器
+ * 自绘光标用的 WESTON_BUFFER_IMAGE，那边 shm_buffer 别名的是 image.pixels，
+ * 是个非空的像素指针。拿它当 SHM 判据，就会把像素内存交给
+ * wl_shm_buffer_begin_access() 当 wl_shm_buffer 读 —— 读出来的 pool 是像素
+ * 内容，默认光标首行全透明时正好是 0，接着读 pool->sigbus_is_impossible
+ * （偏移 0x28）就是 SIGSEGV。 */
+static inline struct wl_shm_buffer *
+shm_buffer_of(struct weston_buffer *buffer)
+{
+	if (!buffer || buffer->type != WESTON_BUFFER_SHM)
+		return NULL;
+
+	return buffer->shm_buffer;
+}
+
 #define D2F(v) pixman_double_to_fixed((double)v)
 
 static void
@@ -297,6 +314,8 @@ repaint_region(struct weston_paint_node *pnode,
 		(struct pixman_renderer *) output->compositor->renderer;
 	struct pixman_surface_state *ps = get_surface_state(pnode->surface);
 	struct pixman_output_state *po = get_output_state(output);
+	struct wl_shm_buffer *shm_buffer =
+		shm_buffer_of(ps->buffer_ref.buffer);
 	pixman_image_t *target_image;
 	pixman_transform_t transform;
 	pixman_filter_t filter;
@@ -319,8 +338,9 @@ repaint_region(struct weston_paint_node *pnode,
 	else
 		filter = PIXMAN_FILTER_NEAREST;
 
-	if (ps->buffer_ref.buffer)
-		wl_shm_buffer_begin_access(ps->buffer_ref.buffer->shm_buffer);
+	/* SIGBUS 保护只对 wl_shm 映射有意义，合成器自绘光标的像素没有 pool */
+	if (shm_buffer)
+		wl_shm_buffer_begin_access(shm_buffer);
 
 	if (pnode->alpha < 1.0) {
 		mask.alpha = 0xffff * pnode->alpha;
@@ -339,8 +359,8 @@ repaint_region(struct weston_paint_node *pnode,
 	if (mask_image)
 		pixman_image_unref(mask_image);
 
-	if (ps->buffer_ref.buffer)
-		wl_shm_buffer_end_access(ps->buffer_ref.buffer->shm_buffer);
+	if (shm_buffer)
+		wl_shm_buffer_end_access(shm_buffer);
 
 	if (pr->repaint_debug)
 		pixman_image_composite32(PIXMAN_OP_OVER,
@@ -471,7 +491,9 @@ draw_paint_node(struct weston_paint_node *pnode,
 	 * terminated. This is a particular use-case and should probably be
 	 * refactored to provide some analogue with the GL-renderer (as in, to
 	 * still maintain the buffer and let the compositor dispose of it). */
-	if (ps->buffer_ref.buffer && !ps->buffer_ref.buffer->shm_buffer) {
+	if (ps->buffer_ref.buffer &&
+	    ps->buffer_ref.buffer->type == WESTON_BUFFER_SHM &&
+	    !ps->buffer_ref.buffer->shm_buffer) {
 		pixman_image_unref(ps->image);
 		ps->image = NULL;
 		return;
