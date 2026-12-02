@@ -167,6 +167,10 @@ struct gl_output_state {
 
 	EGLSurface egl_surface;
 
+	/* winfusion: the present swap interval is stated once for this
+	 * output, on the first repaint while its surface is bound. */
+	bool present_pacing_set;
+
 	struct gl_border_image borders_pending[4];
 	struct gl_border_image borders_current[4];
 	enum gl_border_status border_status;
@@ -3292,6 +3296,33 @@ gl_renderer_repaint_output(struct weston_output *output,
 
 	if (go->egl_surface != EGL_NO_SURFACE) {
 		EGLBoolean ret;
+
+		/* winfusion: the vendor EGL defaults the swap interval to 1,
+		 * which makes eglSwapBuffers wait for SurfaceFlinger. When
+		 * the host treats this surface as on-demand, that wait stops
+		 * the whole weston loop -- clients' frame callbacks and
+		 * presentation feedback ride on this thread -- and clients
+		 * that pace on those signals slow to seconds per frame.
+		 * Default to async presenting: the compositor keeps its own
+		 * timer pace and Android's queue depth bounds the staleness
+		 * to a few frames instead of an unbounded idle. Override
+		 * with WESTON_GL_RENDERER_SWAP_INTERVAL=1 if a host ever
+		 * needs the synchronous behavior back. */
+		if (!go->present_pacing_set) {
+			const char *iv = getenv("WESTON_GL_RENDERER_SWAP_INTERVAL");
+			int interval = iv ? atoi(iv) : 0;
+
+			go->present_pacing_set = true;
+			if (eglSwapInterval(gr->egl_display, interval))
+				weston_log("GL renderer: output present swap "
+					   "interval set to %d\n", interval);
+			else
+				weston_log("GL renderer: setting swap "
+					   "interval %d failed (EGL error "
+					   "%#x), presenting stays "
+					   "synchronous\n",
+					   interval, eglGetError());
+		}
 
 		if (gl_features_has(gr, FEATURE_SWAP_BUFFERS_WITH_DAMAGE) &&
 		    !gr->debug_clear) {
