@@ -319,7 +319,13 @@ weston_pointer_motion_to_abs(struct weston_pointer *pointer,
 	struct weston_coord_global pos;
 
 	if (event->mask & WESTON_POINTER_MOTION_ABS) {
-		return event->abs;
+		struct weston_coord_global abs = event->abs;
+
+		/* 见 libweston.h 里 warp_offset 的注释：warp 生效期间，绝对
+		 * 坐标按偏移平移，等价于把增量从 warp 后的位置起算 */
+		if (pointer->has_warp_offset)
+			abs.c = weston_coord_add(abs.c, pointer->warp_offset);
+		return abs;
 	} else if (event->mask & WESTON_POINTER_MOTION_REL) {
 		pos.c = weston_coord_add(pointer->pos.c, event->rel);
 		return pos;
@@ -4919,6 +4925,13 @@ is_pointer_constraint_enabled(struct weston_pointer_constraint *constraint)
 static void
 weston_pointer_constraint_disable(struct weston_pointer_constraint *constraint)
 {
+	/* 锁失效即没有 warp 可谈：恢复绝对坐标直通（destroy 也先走这里） */
+	if (pointer_constraint_get_type(constraint) ==
+	    POINTER_CONSTRAINT_TYPE_LOCK) {
+		constraint->pointer->has_warp_offset = false;
+		constraint->pointer->warp_offset = weston_coord(0, 0);
+	}
+
 	constraint->view = NULL;
 	pointer_constraint_notify_deactivated(constraint);
 	weston_pointer_end_grab(constraint->grab.pointer);
@@ -5307,6 +5320,7 @@ locked_pointer_set_cursor_position_hint(struct wl_client *client,
 {
 	struct weston_pointer_constraint *constraint =
 		wl_resource_get_user_data(resource);
+	struct weston_coord_surface hint;
 
 	/* Ignore a set cursor hint that was sent after the lock was cancelled.
 	 */
@@ -5315,10 +5329,35 @@ locked_pointer_set_cursor_position_hint(struct wl_client *client,
 	    constraint->resource != resource)
 		return;
 
+	hint = weston_coord_surface_from_fixed(surface_x,
+					       surface_y,
+					       constraint->surface);
+
+	/* winfusion: 上游要等下一个 motion 或锁销毁才应用 hint。上位机送的是
+	 * 物理绝对坐标：设备安静时没有下一条 motion，warp 永远挂起（键盘导航
+	 * 光标不动）；设备一动，下一条绝对事件又先于 hint 把指针按回物理位置。
+	 * 这里当场应用：指针移到 hint 目标、通知客户端，并把「warp 目标与当时
+	 * 物理位的差」记进注入偏移，之后的绝对事件从这个差值继续走。
+	 * 偏移要对原始物理位求差——pointer->pos 此时可能已经带着上一次 warp
+	 * 的偏移，直接用会把偏移叠两层。 */
+	if (constraint->view && is_within_constraint_region(constraint, hint)) {
+		struct weston_pointer *pointer = constraint->pointer;
+		struct weston_coord_global target =
+			weston_coord_surface_to_global(constraint->view, hint);
+		struct weston_coord raw = pointer->pos.c;
+
+		if (pointer->has_warp_offset)
+			raw = weston_coord_sub(raw, pointer->warp_offset);
+
+		pointer->warp_offset = weston_coord_sub(target.c, raw);
+		pointer->has_warp_offset = true;
+		weston_pointer_move_to(pointer, target);
+		constraint->hint_is_pending = false;
+		return;
+	}
+
 	constraint->hint_is_pending = true;
-	constraint->hint_pending = weston_coord_surface_from_fixed(surface_x,
-								   surface_y,
-								   constraint->surface);
+	constraint->hint_pending = hint;
 }
 
 static void

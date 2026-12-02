@@ -837,6 +837,15 @@ struct weston_pointer {
 	wl_fixed_t sx, sy;
 	uint32_t button_count;
 
+	/* winfusion: 锁定指针的 warp 仿真。程序用
+	 * zwp_locked_pointer_v1.set_cursor_position_hint 挪光标（键盘选中等），
+	 * 而上位机送进来的是物理绝对坐标——照原样应用的话，下一条绝对事件就把
+	 * 光标拽回物理位置，warp 等于没发生。hint 生效期间记下这个偏移，绝对
+	 * 注入统一加上它：后续移动从 warp 后的位置起算，与 X11 的 warp 语义一致。
+	 * 见 input.c 的 weston_pointer_motion_to_abs()。 */
+	struct weston_coord warp_offset;
+	bool has_warp_offset;
+
 	struct wl_listener output_destroy_listener;
 
 	struct wl_list timestamps_list;
