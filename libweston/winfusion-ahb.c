@@ -138,6 +138,10 @@ winfusion_ahb_format_from_drm(uint32_t drm_format, uint32_t *ahb_format)
 	case DRM_FORMAT_XRGB8888:
 		*ahb_format = WINFUSION_AHB_BGRA_8888;
 		return true;
+	case DRM_FORMAT_ABGR2101010:
+	case DRM_FORMAT_XBGR2101010:
+		*ahb_format = AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM;
+		return true;
 	default:
 		return false;
 	}
@@ -174,6 +178,8 @@ winfusion_ahb_drm_from_ahb(uint32_t ahb_format)
 		return DRM_FORMAT_XBGR8888;
 	case WINFUSION_AHB_BGRA_8888:
 		return DRM_FORMAT_ARGB8888;
+	case AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM:
+		return DRM_FORMAT_XBGR2101010;
 	default:
 		return 0;
 	}
@@ -197,6 +203,8 @@ winfusion_ahb_bytes_per_pixel(uint32_t drm_format)
 	case DRM_FORMAT_XBGR8888:
 	case DRM_FORMAT_ARGB8888:
 	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_ABGR2101010:
+	case DRM_FORMAT_XBGR2101010:
 		return 4;
 	default:
 		return 0;
@@ -266,45 +274,71 @@ winfusion_ahb_get_layout(AHardwareBuffer *ahb, uint32_t drm_format,
 	return true;
 }
 
+/*
+ * Probe one (AHardwareBuffer format, DRM fourcc) pair the way the import path
+ * will consume it: allocate a 4x4 buffer and read its layout back.
+ *
+ * Each pair is one AHardwareBuffer format with the DRM format that maps to it;
+ * probing two AHardwareBuffer formats against a single DRM format would test a
+ * mapping no client can ever produce.
+ */
+static bool
+winfusion_ahb_probe_format(uint32_t ahb_format, uint32_t drm_format)
+{
+	AHardwareBuffer_Desc desc = {
+		.width = 4,
+		.height = 4,
+		.layers = 1,
+		.format = ahb_format,
+		.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+			 AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT,
+	};
+	AHardwareBuffer *ahb = NULL;
+	uint64_t size = 0, modifier = 0;
+	uint32_t stride = 0;
+	bool supported;
+
+	if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb)
+		return false;
+
+	supported = winfusion_ahb_get_layout(ahb, drm_format, &size, &modifier,
+					     &stride);
+	AHardwareBuffer_release(ahb);
+	return supported;
+}
+
 static bool
 winfusion_ahb_supported(void)
 {
 	/*
-	 * Each pair is one AHardwareBuffer format with the DRM format that maps
-	 * to it, so the probe exercises the same conversion the import path
-	 * will. Probing two AHardwareBuffer formats against a single DRM format
-	 * would test a mapping no client can ever produce.
+	 * Only the 8-bit pairs gate the protocol: they are what every client
+	 * that exists today presents, so if any of them is missing the
+	 * zero-copy path must not be advertised at all.
 	 */
 	static const struct {
 		uint32_t ahb_format;
 		uint32_t drm_format;
-	} formats[] = {
+	} required[] = {
 		{ AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM, DRM_FORMAT_ABGR8888 },
 		{ WINFUSION_AHB_BGRA_8888, DRM_FORMAT_ARGB8888 },
 	};
 
-	for (unsigned int i = 0; i < ARRAY_LENGTH(formats); i++) {
-		AHardwareBuffer_Desc desc = {
-			.width = 4,
-			.height = 4,
-			.layers = 1,
-			.format = formats[i].ahb_format,
-			.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
-				 AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT,
-		};
-		AHardwareBuffer *ahb = NULL;
-		uint64_t size = 0, modifier = 0;
-		uint32_t stride = 0;
-
-		if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb)
-			return false;
-
-		bool supported = winfusion_ahb_get_layout(
-			ahb, formats[i].drm_format, &size, &modifier, &stride);
-		AHardwareBuffer_release(ahb);
-		if (!supported)
+	for (unsigned int i = 0; i < ARRAY_LENGTH(required); i++) {
+		if (!winfusion_ahb_probe_format(required[i].ahb_format,
+						required[i].drm_format))
 			return false;
 	}
+
+	/*
+	 * 10-bit is additive: it is only ever requested by a client that asks
+	 * for such a swapchain, so a device that cannot allocate it must keep
+	 * the 8-bit zero-copy path it already had. Probe it for the log, never
+	 * for the gate.
+	 */
+	if (!winfusion_ahb_probe_format(AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM,
+					DRM_FORMAT_ABGR2101010))
+		weston_log("winfusion-ahb: R10G10B10A2 cannot be allocated here, "
+			   "10-bit swapchains stay on the fallback path\n");
 
 	return true;
 }
