@@ -154,6 +154,20 @@ struct winfusion_output {
  * compositor accepts and then cannot composite. The import path converts all
  * four of these to a pixel format; this list is the other half of that
  * promise.
+ *
+ * The list currently stops at 8-bit even though the import path accepts the
+ * 10-bit pair (ABGR2101010 / XBGR2101010 -> R10G10B10A2_UNORM). That is
+ * deliberate for now, not an oversight in the pair above: this array selects
+ * the EGLConfig for the output surface (gl_renderer_create_window_surface),
+ * and it also decides what the compositor can composite into. Adding 2101010
+ * here would only be honest if the Android surface underneath could take it,
+ * which depends on the device's gralloc. Until that is established on real
+ * hardware, a client's 10-bit content is reduced to 8-bit at composite time
+ * regardless, so widening this list early would advertise a precision the
+ * stack cannot deliver end to end.
+ *
+ * Consequence worth knowing when reading the import path: it is a superset of
+ * this list on purpose. Widen both together, never just the import side.
  */
 static const uint32_t winfusion_pixel_formats[] = {
         DRM_FORMAT_XBGR8888,

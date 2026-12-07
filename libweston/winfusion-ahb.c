@@ -167,6 +167,21 @@ struct winfusion_ahb_state {
  * Deriving the fourcc from it keeps everything downstream (pixel format,
  * swizzle) describing the memory that actually exists. Returns 0 for a format
  * this compositor cannot describe, which is the one case worth refusing.
+ *
+ * The recovered fourcc is deliberately the opaque form (XBGR*), because
+ * AHARDWAREBUFFER_FORMAT_* has no separate "with alpha" spelling: variants of
+ * one format are told apart by usage flags, not by the format value. A buffer
+ * is therefore always described as opaque here.
+ *
+ * What that costs: pixel_format_is_opaque() keys off opaque_substitute, and
+ * surface-state.c:469 feeds it straight into surface->is_opaque. So a producer
+ * that declared an alpha form (DRM_FORMAT_ABGR8888 / ABGR2101010) and therefore
+ * really did write meaningful alpha gets composited as a fully opaque surface --
+ * its transparent pixels come out as whatever colour sits underneath the alpha.
+ * The 8-bit wrap chain hits this as well (it declares ABGR8888 and allocates
+ * R8G8B8A8); it has only gone unnoticed because wine's swapchains are opaque in
+ * practice. Fixing it properly needs the alpha-ness carried end to end (either a
+ * protocol field or a fourcc that keeps A instead of X), not a patch here.
  */
 static uint32_t
 winfusion_ahb_drm_from_ahb(uint32_t ahb_format)
@@ -334,6 +349,21 @@ winfusion_ahb_supported(void)
 	 * for such a swapchain, so a device that cannot allocate it must keep
 	 * the 8-bit zero-copy path it already had. Probe it for the log, never
 	 * for the gate.
+	 *
+	 * Note that nothing on this stack produces a 10-bit buffer yet, so the
+	 * import cases above are reachable only by a client that is itself
+	 * extended: bionic-vulkan-wrapper's wsi_winfusion advertises exactly one
+	 * surface format (VK_FORMAT_R8G8B8A8_UNORM) and rejects every other
+	 * imageFormat in create_swapchain, and mesa-bionic's winfusion AHB path
+	 * has the same 8-bit-only whitelist (wsi_wl_ahb_format_supported). The
+	 * line below is therefore the only thing this probe currently drives:
+	 * it says whether the *device* could allocate such a buffer, which is a
+	 * precondition for extending those two producers, nothing more.
+	 *
+	 * Also worth knowing before extending them: the compositor's own output
+	 * side is 8-bit only (winfusion_pixel_formats[] in backend-winfusion),
+	 * so a client's 10-bit content would still be reduced to 8-bit when the
+	 * output is composited for the Android surface.
 	 */
 	if (!winfusion_ahb_probe_format(AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM,
 					DRM_FORMAT_ABGR2101010))
